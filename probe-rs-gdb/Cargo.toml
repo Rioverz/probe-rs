@@ -1,0 +1,18 @@
+[package]
+name = "probe-rs-gdb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+homepage.workspace = true
+description = "The probe-rs GDB target description and memory map as a library."
+publish = false
+
+[dependencies]
+# `default-features` cannot be overridden on a workspace dependency.
+probe-rs = { path = "../probe-rs", default-features = false }
+
+[lints]
+workspace = true

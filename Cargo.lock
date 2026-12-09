@@ -3249,6 +3249,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "probe-rs-gdb"
+version = "0.32.0"
+dependencies = [
+ "probe-rs",
+]
+
+[[package]]
 name = "probe-rs-linux"
 version = "0.32.0"
 dependencies = [
