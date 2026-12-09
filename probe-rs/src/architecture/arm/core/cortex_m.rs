@@ -143,6 +143,26 @@ impl IdPfr1 {
     }
 }
 
+memory_mapped_bitfield_register! {
+    /// Configuration and Control Register.
+    pub struct Ccr(pub u32);
+    0xE000_ED14, "CCR",
+    impl From;
+    /// Instruction cache enable (ARMv7-M and ARMv8-M).
+    pub ic, _: 17;
+    /// Data cache enable (ARMv7-M and ARMv8-M).
+    pub dc, _: 16;
+}
+
+memory_mapped_bitfield_register! {
+    /// Debug Security Control and Status Register (ARMv8-M).
+    pub struct Dscsr(pub u32);
+    0xE000_EE08, "DSCSR",
+    impl From;
+    /// The current domain is Secure.
+    pub cds, _: 16;
+}
+
 pub(crate) fn read_core_reg(
     memory: &mut dyn ArmMemoryInterface,
     addr: RegisterId,

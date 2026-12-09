@@ -131,6 +131,15 @@ impl From<Dfsr> for u32 {
     }
 }
 
+/// The halt reason part of the Cortex-M state.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CortexMHaltContext {
+    current_state: CoreStatus,
+    pending_step: bool,
+    pc_written: bool,
+    semihosting_command: Option<SemihostingCommand>,
+}
+
 /// The state cache of a Cortex-M core.
 ///
 /// This state is used internally to not having to poll the core constantly.
@@ -201,6 +210,24 @@ impl CortexMState {
 
     fn initialized(&self) -> bool {
         self.initialized
+    }
+
+    /// Returns the cached halt reason and step flags, to put back after code ran.
+    pub(crate) fn halt_context(&self) -> CortexMHaltContext {
+        CortexMHaltContext {
+            current_state: self.current_state,
+            pending_step: self.pending_step,
+            pc_written: self.pc_written,
+            semihosting_command: self.semihosting_command,
+        }
+    }
+
+    /// Puts back a halt context taken earlier.
+    pub(crate) fn restore_halt_context(&mut self, context: CortexMHaltContext) {
+        self.current_state = context.current_state;
+        self.pending_step = context.pending_step;
+        self.pc_written = context.pc_written;
+        self.semihosting_command = context.semihosting_command;
     }
 }
 

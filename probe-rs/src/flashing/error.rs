@@ -8,6 +8,33 @@ pub enum FlashError {
     /// The caller requested preservation of a prepared target but did not halt it.
     #[error("The prepared target clock requires an already halted core.")]
     PreparedTargetNotHalted,
+    /// The erase cannot keep the core as it was on this target.
+    ///
+    /// Nothing was erased and the core was given back. Retry without keeping the core.
+    #[error("The erase cannot keep the core as it was: {reason}")]
+    KeepCoreRefused {
+        /// Why the core cannot be kept.
+        reason: String,
+    },
+    /// The core was reset while the flash algorithm ran for an erase that keeps the core.
+    ///
+    /// The saved registers and RAM were not written back.
+    #[error("The core was reset while the flash algorithm ran; its state was not restored.")]
+    KeepCoreResetDuringErase,
+    /// Writing the saved core state back failed.
+    ///
+    /// The core is halted, and its registers and RAM may be partly written back. Do not retry
+    /// with the core kept, since that would save this state. Erase without keeping the core, or
+    /// reset the target.
+    #[error("Restoring the core after the erase failed; the core was not kept.")]
+    KeepCoreRestoreFailed {
+        /// The error of the write-back.
+        source: Box<FlashError>,
+        /// The error of the erase, or of saving this or another core.
+        ///
+        /// It is `None` when the erase succeeded.
+        run_error: Option<Box<FlashError>>,
+    },
     /// No flash algorithm was found by the given name.
     #[error("The {name} target has no flash algorithm called {name}")]
     AlgorithmNotFound {
@@ -236,4 +263,13 @@ pub enum FlashError {
         /// The name of the missing field.
         field: &'static str,
     },
+}
+
+/// Returns `true` if `error` or one of its sources satisfies `predicate`.
+pub(super) fn has_cause(
+    error: &FlashError,
+    predicate: impl Fn(&(dyn std::error::Error + 'static)) -> bool,
+) -> bool {
+    let first: &(dyn std::error::Error + 'static) = error;
+    std::iter::successors(Some(first), |error| error.source()).any(predicate)
 }

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use probe_rs_target::{MemoryRange, MemoryRegion, NvmRegion, SectorInfo};
 
 use crate::Session;
+use crate::flashing::keep_core::{cores_to_keep, with_cores_kept};
 use crate::flashing::progress::ProgressOperation;
 use crate::flashing::{DownloadOptions, FlashError, FlashLoader, flasher::Flasher};
 use crate::flashing::{FlashLayout, FlashSector};
@@ -15,6 +16,24 @@ struct FlasherWithRegions {
     regions: Vec<NvmRegion>,
 }
 
+/// Options of an erase.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct EraseOptions {
+    /// Write back the bytes of the erased sectors that are outside the range.
+    ///
+    /// Only a range erase uses it. A mass erase ignores it.
+    pub restore: bool,
+    /// Read the RTT output of the flash algorithm.
+    pub read_flasher_rtt: bool,
+    /// Keep the core as it was, without a reset.
+    ///
+    /// The registers, the halt reason, the RAM the algorithm uses and the run state are
+    /// restored. Only Cortex-M cores are supported; any other core is refused before anything
+    /// is erased.
+    pub keep_core: bool,
+}
+
 /// Mass-erase all nonvolatile memory.
 ///
 /// The optional progress will only be used to emit RTT messages.
@@ -24,7 +43,26 @@ pub fn erase_all(
     progress: &mut FlashProgress<'_>,
     read_flasher_rtt: bool,
 ) -> Result<(), FlashError> {
+    erase_all_with_options(
+        session,
+        progress,
+        EraseOptions {
+            read_flasher_rtt,
+            ..Default::default()
+        },
+    )
+}
+
+/// Mass-erase all nonvolatile memory, with options.
+///
+/// `restore` is ignored: the whole memory is erased.
+pub fn erase_all_with_options(
+    session: &mut Session,
+    progress: &mut FlashProgress<'_>,
+    options: EraseOptions,
+) -> Result<(), FlashError> {
     tracing::debug!("Erasing all...");
+    let read_flasher_rtt = options.read_flasher_rtt;
 
     // TODO: this first loop is pretty much identical to FlashLoader::prepare_plan - can we simplify?
 
@@ -84,6 +122,7 @@ pub fn erase_all(
                 flasher: {
                     let mut flasher = Flasher::new(session.target(), core, algo)?;
                     flasher.read_rtt_output(read_flasher_rtt);
+                    flasher.keep_core = options.keep_core;
                     flasher
                 },
                 regions: vec![region],
@@ -140,6 +179,28 @@ pub fn erase_all(
     // which only covers the memory that algorithm serves. Running it once per algorithm would
     // erase the chip repeatedly, so it is only run for the first one.
     let sequence_erases_whole_chip = session.has_sequence_erase_all();
+
+    if options.keep_core {
+        let cores = cores_to_keep(
+            session,
+            algos.iter().map(|el| &el.flasher),
+            false,
+            sequence_erases_whole_chip,
+        )?;
+        return with_cores_kept(session, cores, |session| {
+            erase_all_flashers(session, progress, algos, sequence_erases_whole_chip)
+        });
+    }
+
+    erase_all_flashers(session, progress, algos, sequence_erases_whole_chip)
+}
+
+fn erase_all_flashers(
+    session: &mut Session,
+    progress: &mut FlashProgress<'_>,
+    algos: Vec<FlasherWithRegions>,
+    sequence_erases_whole_chip: bool,
+) -> Result<(), FlashError> {
     let mut chip_erased = false;
 
     for el in algos {
@@ -228,6 +289,34 @@ pub fn erase(
     restore: bool,
     read_flasher_rtt: bool,
 ) -> Result<(), FlashError> {
+    erase_with_options(
+        session,
+        progress,
+        address_start,
+        address_end,
+        EraseOptions {
+            restore,
+            read_flasher_rtt,
+            ..Default::default()
+        },
+    )
+}
+
+/// Erases the flash that covers an address range, with options.
+///
+/// The bytes erased are the same as for `erase`.
+pub fn erase_with_options(
+    session: &mut Session,
+    progress: &mut FlashProgress<'_>,
+    address_start: u64,
+    address_end: u64,
+    options: EraseOptions,
+) -> Result<(), FlashError> {
+    let EraseOptions {
+        restore,
+        read_flasher_rtt,
+        keep_core,
+    } = options;
     tracing::debug!("Erasing {address_start:08x}..{address_end:08x} (restore={restore})");
 
     let address_range = address_start..address_end;
@@ -272,9 +361,8 @@ pub fn erase(
         tracing::debug!("     -- using algorithm: {}", algo.name);
     }
 
+    let mut flashers = Vec::new();
     for ((algo_name, core_name), regions) in algos {
-        tracing::debug!("Erasing with algorithm: {}", algo_name);
-
         // This can't fail, algo_name comes from the target.
         let algo = session.target().flash_algorithm_by_name(&algo_name);
         let algo = algo.unwrap();
@@ -283,6 +371,7 @@ pub fn erase(
         let mut flasher = Flasher::new(session.target(), core_index, algo)?;
 
         flasher.read_rtt_output(read_flasher_rtt);
+        flasher.keep_core = keep_core;
 
         let sectors = flasher
             .flash_algorithm()
@@ -294,14 +383,52 @@ pub fn erase(
             })
             .collect::<Vec<_>>();
 
+        flashers.push((flasher, core_index, sectors));
+    }
+
+    if keep_core {
+        let cores = cores_to_keep(session, flashers.iter().map(|(f, _, _)| f), restore, false)?;
+        return with_cores_kept(session, cores, |session| {
+            erase_flashers(
+                session,
+                progress,
+                flashers,
+                restore,
+                read_flasher_rtt,
+                address_start..address_end,
+            )
+        });
+    }
+
+    erase_flashers(
+        session,
+        progress,
+        flashers,
+        restore,
+        read_flasher_rtt,
+        address_start..address_end,
+    )
+}
+
+fn erase_flashers(
+    session: &mut Session,
+    progress: &mut FlashProgress<'_>,
+    flashers: Vec<(Flasher, usize, Vec<SectorInfo>)>,
+    restore: bool,
+    read_flasher_rtt: bool,
+    address_range: std::ops::Range<u64>,
+) -> Result<(), FlashError> {
+    for (mut flasher, core_index, sectors) in flashers {
+        tracing::debug!("Erasing with algorithm: {}", flasher.flash_algorithm().name);
+
         let restore_data = if restore {
             read_restore_data(
                 &mut flasher,
                 session,
                 core_index,
                 &sectors,
-                address_start,
-                address_end,
+                address_range.start,
+                address_range.end,
             )?
         } else {
             Vec::new()

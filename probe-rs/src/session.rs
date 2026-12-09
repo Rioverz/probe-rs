@@ -7,6 +7,7 @@ use crate::{
             ArmError, DapAccess, FullyQualifiedApAddress, SwoAccess, SwoConfig, SwoReader,
             communication_interface::{ArmDebugInterface, SwdSequence},
             component::{TraceSink, get_arm_components},
+            core::CortexMState,
             dp::{DpAddress, DpRegisterAddress},
             memory::{ArmMemoryInterface, CoresightComponent},
             sequences::{ArmDebugSequence, DefaultArmSequence},
@@ -24,7 +25,7 @@ use crate::{
     config::{
         DebugSequence, MemoryApExt, RegistryError, Target, TargetSelector, registry::Registry,
     },
-    core::{Architecture, CombinedCoreState},
+    core::{Architecture, CombinedCoreState, SpecificCoreState},
     flashing::FlashError,
     memory_port::MemoryAccessPort,
     probe::{
@@ -933,6 +934,22 @@ impl Session {
         self.memory_map_detected = true;
 
         Ok(())
+    }
+
+    /// Returns the Cortex-M state cache of a core, or `None` if it is not M-profile.
+    pub(crate) fn cortex_m_state_mut(&mut self, core_index: usize) -> Option<&mut CortexMState> {
+        match &mut self.cores.get_mut(core_index)?.specific_state {
+            SpecificCoreState::Armv6m(state)
+            | SpecificCoreState::Armv7m(state)
+            | SpecificCoreState::Armv7em(state)
+            | SpecificCoreState::Armv8m(state) => Some(state),
+            SpecificCoreState::Armv7a(_)
+            | SpecificCoreState::Armv7r(_)
+            | SpecificCoreState::Armv8a(_)
+            | SpecificCoreState::Riscv(_)
+            | SpecificCoreState::Riscv64(_)
+            | SpecificCoreState::Xtensa(_) => None,
+        }
     }
 
     /// Check if the connected device has a debug erase sequence defined

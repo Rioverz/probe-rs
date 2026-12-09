@@ -52,6 +52,7 @@ mod flash_algorithm;
 mod flasher;
 mod host_flasher;
 pub mod host_sequence;
+mod keep_core;
 mod loader;
 mod progress;
 #[cfg(feature = "builtin-formats")]

@@ -2,7 +2,9 @@ use probe_rs_target::{RawFlashAlgorithm, TransferEncoding};
 use tracing::Level;
 use zerocopy::IntoBytes;
 
+use super::keep_core::{check_kept_core_halt, failed_erase_error, reset_during_erase};
 use super::{FlashAlgorithm, FlashBuilder, FlashError, FlashPage, FlashProgress};
+use crate::architecture::arm::core::cortex_m::Vtor;
 use crate::config::NvmRegion;
 use crate::error::Error;
 use crate::flashing::encoder::FlashEncoder;
@@ -10,7 +12,7 @@ use crate::flashing::{FlashLayout, FlashSector};
 use crate::memory::MemoryInterface;
 use crate::rtt::{Rtt, RttTarget, ScanRegion};
 use crate::{Core, InstructionSet, RegisterValue, core::CoreRegisters, session::Session};
-use crate::{CoreStatus, Target};
+use crate::{CoreStatus, MemoryMappedRegister, Target};
 use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::{
@@ -178,10 +180,15 @@ pub struct Flasher {
     pub(super) regions: Vec<LoadedRegion>,
     pub(super) read_flasher_rtt: bool,
     pub(super) preserve_prepared_target_clock: bool,
+    /// The erase keeps the core, so the algorithm load does not reset it.
+    pub(super) keep_core: bool,
 }
 
 /// The byte used to fill the stack when checking for stack overflows.
 const STACK_FILL_BYTE: u8 = 0x56;
+
+/// The offset of the reset handler in the Cortex-M vector table.
+const RESET_VECTOR_OFFSET: u64 = 4;
 
 impl Flasher {
     /// Creates a new Flasher object.
@@ -204,6 +211,7 @@ impl Flasher {
             regions: Vec::new(),
             read_flasher_rtt: false,
             preserve_prepared_target_clock: false,
+            keep_core: false,
         })
     }
 
@@ -254,7 +262,7 @@ impl Flasher {
         let mut core = session.core(self.core_index).map_err(FlashError::Core)?;
 
         // TODO: we probably want a full system reset here to make sure peripherals don't interfere.
-        if !self.preserve_prepared_target_clock {
+        if !self.preserve_prepared_target_clock && !self.keep_core {
             tracing::debug!("Reset and halt core {}", self.core_index);
             core.reset_and_halt(Duration::from_millis(500))
                 .map_err(FlashError::ResetAndHalt)?;
@@ -340,8 +348,13 @@ impl Flasher {
         self.ensure_loaded(session)?;
 
         let core = session.core(self.core_index).map_err(FlashError::Core)?;
-        let mut flasher =
-            ActiveFlasher::new(core, &self.flash_algorithm, progress, self.read_flasher_rtt)?;
+        let mut flasher = ActiveFlasher::new(
+            core,
+            &self.flash_algorithm,
+            progress,
+            self.read_flasher_rtt,
+            self.keep_core,
+        )?;
 
         flasher.init(clock)?;
 
@@ -357,7 +370,13 @@ impl Flasher {
         self.ensure_loaded(session)?;
 
         let core = session.core(self.core_index).map_err(FlashError::Core)?;
-        ActiveFlasher::new(core, &self.flash_algorithm, progress, self.read_flasher_rtt)
+        ActiveFlasher::new(
+            core,
+            &self.flash_algorithm,
+            progress,
+            self.read_flasher_rtt,
+            self.keep_core,
+        )
     }
 
     /// Erases all flash memory using a debug sequence.
@@ -398,8 +417,18 @@ impl Flasher {
     where
         F: FnOnce(&mut ActiveFlasher<'_, 'p, Erase>, &mut [LoadedRegion]) -> Result<T, FlashError>,
     {
+        let keep_core = self.keep_core;
         let (mut active, data) = self.init(session, progress, None)?;
-        let r = f(&mut active, data)?;
+        let r = match f(&mut active, data) {
+            Ok(r) => r,
+            // After a reset the algorithm state is gone, so there is no uninit.
+            Err(error) if keep_core && !reset_during_erase(&error) => {
+                // Lock the flash again after a failed erase.
+                let uninit = active.uninit();
+                return Err(failed_erase_error(error, uninit));
+            }
+            Err(error) => return Err(error),
+        };
         active.uninit()?;
         Ok(r)
     }
@@ -745,6 +774,7 @@ pub struct ActiveFlasher<'op, 'p, O: Operation> {
     progress: &'op mut FlashProgress<'p>,
     flash_algorithm: &'op FlashAlgorithm,
     read_flasher_rtt: bool,
+    keep_core: bool,
     _operation: PhantomData<O>,
 }
 
@@ -754,6 +784,7 @@ impl<'op, 'p, O: Operation> ActiveFlasher<'op, 'p, O> {
         flash_algorithm: &'op FlashAlgorithm,
         progress: &'op mut FlashProgress<'p>,
         read_flasher_rtt: bool,
+        keep_core: bool,
     ) -> Result<Self, FlashError> {
         let instruction_set = core.instruction_set().map_err(FlashError::Core)?;
 
@@ -765,6 +796,7 @@ impl<'op, 'p, O: Operation> ActiveFlasher<'op, 'p, O> {
             progress,
             flash_algorithm,
             read_flasher_rtt,
+            keep_core,
             _operation: PhantomData,
         })
     }
@@ -1031,7 +1063,12 @@ impl<'op, 'p, O: Operation> ActiveFlasher<'op, 'p, O> {
                 .status()
                 .map_err(FlashError::UnableToReadCoreStatus)?
             {
-                CoreStatus::Halted(_) => {
+                CoreStatus::Halted(reason) => {
+                    if self.keep_core {
+                        let pc = self.pc()?;
+                        let load_address = self.flash_algorithm.load_address;
+                        check_kept_core_halt(pc, load_address, reason, || self.reset_handler())?;
+                    }
                     // Once the core is halted we know for sure all RTT data is written
                     // so we can read all of it.
                     self.read_rtt()?;
@@ -1099,6 +1136,25 @@ impl<'op, 'p, O: Operation> ActiveFlasher<'op, 'p, O> {
         }
 
         Ok(())
+    }
+
+    /// The address of the reset handler, where the vector catch stops.
+    fn reset_handler(&mut self) -> Result<u64, FlashError> {
+        let vtor = self
+            .core
+            .read_word_32(Vtor::get_mmio_address())
+            .map_err(FlashError::Core)?;
+        let reset_handler = self
+            .core
+            .read_word_32(u64::from(vtor) + RESET_VECTOR_OFFSET)
+            .map_err(FlashError::Core)?;
+        Ok(u64::from(reset_handler & !1))
+    }
+
+    fn pc(&mut self) -> Result<u64, FlashError> {
+        self.core
+            .read_core_reg(self.core.program_counter())
+            .map_err(FlashError::Core)
     }
 
     fn check_for_stack_overflow(&mut self) -> Result<(), FlashError> {

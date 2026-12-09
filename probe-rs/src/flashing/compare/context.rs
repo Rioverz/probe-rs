@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use super::Purpose;
+use crate::flashing::error::has_cause;
 use crate::flashing::{ActiveFlasher, FlashAlgorithm, FlashError, FlashProgress, Flasher, Verify};
 use crate::probe::DebugProbeError;
 use crate::probe::stlink::StlinkError;
@@ -172,15 +173,6 @@ impl<'a> CompareContext<'a> {
         let mut active = flasher.activate::<Verify>(self.session, &mut self.progress)?;
         active.uninit()
     }
-}
-
-/// Returns `true` if `error` or one of its sources satisfies `predicate`.
-fn has_cause(
-    error: &FlashError,
-    predicate: impl Fn(&(dyn std::error::Error + 'static)) -> bool,
-) -> bool {
-    let first: &(dyn std::error::Error + 'static) = error;
-    std::iter::successors(Some(first), |error| error.source()).any(predicate)
 }
 
 /// Returns `true` if the cause of `error` is the probe.

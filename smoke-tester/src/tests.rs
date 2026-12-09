@@ -9,6 +9,7 @@ use probe_rs::{
 };
 
 pub mod benchmark;
+pub mod erase_state;
 pub mod stepping;
 
 use crate::{
