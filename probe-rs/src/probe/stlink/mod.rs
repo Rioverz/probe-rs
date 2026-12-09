@@ -34,6 +34,8 @@ use std::{cmp::Ordering, sync::Arc, time::Duration};
 use constants::{JTagFrequencyToDivider, Mode, Status, SwdFrequencyToDelayCount, commands};
 use usb_interface::{StLinkUsb, StLinkUsbDevice, TIMEOUT};
 
+pub use usb_interface::TIMEOUT as USB_TIMEOUT;
+
 /// Maximum length of 32 bit reads in bytes.
 ///
 /// Length has been determined by experimenting with
@@ -1875,9 +1877,15 @@ fn is_wait_error(e: &StlinkError) -> bool {
     )
 }
 
+/// The number of attempts of a transfer that the probe answers with WAIT.
+pub const WAIT_RETRY_ATTEMPTS: u32 = 13;
+
+/// The sleep after the first WAIT. It doubles after each later one.
+pub const WAIT_RETRY_FIRST_BACKOFF: Duration = Duration::from_micros(100);
+
 fn retry_on_wait<R>(mut f: impl FnMut() -> Result<R, StlinkError>) -> Result<R, StlinkError> {
     let mut last_err = None;
-    for attempt in 0..13 {
+    for attempt in 0..WAIT_RETRY_ATTEMPTS {
         match f() {
             Ok(res) => return Ok(res),
             Err(e) => {
@@ -1891,7 +1899,7 @@ fn retry_on_wait<R>(mut f: impl FnMut() -> Result<R, StlinkError>) -> Result<R, 
         }
 
         // Sleep with exponential backoff.
-        thread::sleep(Duration::from_micros(100 << attempt));
+        thread::sleep(WAIT_RETRY_FIRST_BACKOFF * (1 << attempt));
     }
 
     tracing::warn!("too many retries, giving up");
