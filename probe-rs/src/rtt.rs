@@ -407,15 +407,62 @@ impl Rtt {
         })
     }
 
-    /// Attempts to detect an RTT control block in the specified RAM region(s) and returns an
-    /// instance if a valid control block was found.
+    /// Attaches to the one valid control block in `region`.
+    ///
+    /// Every RTT ID match is tried once, in the order the ranges are listed. A stale match (not
+    /// found, corrupted, or with a buffer that cannot be reached) is skipped, and the first such
+    /// error is kept. `ScanRegion::Exact` attaches at its address without a search.
+    ///
+    /// Returns `MultipleControlBlocksFound` with the addresses sorted when more than one block is
+    /// valid, the first stale error (or else `ControlBlockNotFound`) when none is, and a `Probe`
+    /// error for a failed range read or any other read error.
     pub fn attach_region(
         memory: &mut impl MemoryInterface,
         target: &RttTarget,
         region: &ScanRegion,
     ) -> Result<Rtt, Error> {
-        let ptr = Self::find_control_block(memory, target, region)?;
-        Self::attach_at(memory, target, ptr)
+        let ranges = match Self::scan_plan(target, region)? {
+            ScanPlan::At(ptr) => return Self::attach_at(memory, target, ptr),
+            ScanPlan::Search(ranges) => ranges,
+        };
+
+        let mut tried = Vec::new();
+        let mut found = Vec::new();
+        let mut first_skip = None;
+        for range in ranges {
+            let Some(matches) = Self::id_matches(memory, range) else {
+                continue;
+            };
+            for ptr in matches? {
+                if tried.contains(&ptr) {
+                    continue;
+                }
+                tried.push(ptr);
+
+                match Self::attach_at(memory, target, ptr) {
+                    Ok(rtt) => found.push(rtt),
+                    Err(
+                        error @ (Error::ControlBlockNotFound
+                        | Error::ControlBlockCorrupted(_)
+                        | Error::BufferNotReachable { .. }),
+                    ) => {
+                        tracing::debug!("Skipping RTT ID at {ptr:#010x}: {error}");
+                        first_skip.get_or_insert(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        match found.len() {
+            0 => Err(first_skip.unwrap_or(Error::ControlBlockNotFound)),
+            1 => Ok(found.remove(0)),
+            _ => {
+                let mut addresses = found.iter().map(|rtt| rtt.ptr).collect::<Vec<_>>();
+                addresses.sort_unstable();
+                Err(Error::MultipleControlBlocksFound(addresses))
+            }
+        }
     }
 
     /// Attempts to detect an RTT control block anywhere in the target RAM and returns an instance
@@ -424,67 +471,22 @@ impl Rtt {
         Self::attach_region(memory, target, &ScanRegion::default())
     }
 
-    /// Attempts to detect an RTT control block in the specified RAM region(s) and returns an
-    /// address if a valid control block location was found.
+    /// Returns the address of the first RTT ID in each range, without validating it.
+    ///
+    /// A range that cannot be read is left out.
     pub fn find_control_block(
         memory: &mut impl MemoryInterface,
         target: &RttTarget,
         region: &ScanRegion,
     ) -> Result<u64, Error> {
-        let ranges = match region.clone() {
-            ScanRegion::Exact(addr) => {
-                tracing::debug!("Scanning at exact address: {:#010x}", addr);
-
-                return Ok(addr);
-            }
-            ScanRegion::Ram => {
-                tracing::debug!("Scanning whole RAM");
-
-                target
-                    .memory_regions
-                    .iter()
-                    .filter_map(MemoryRegion::as_ram_region)
-                    .filter(|r| !r.is_alias)
-                    .map(|r| r.range.clone())
-                    .collect()
-            }
-            ScanRegion::Ranges(regions) if regions.is_empty() => {
-                // We have no regions to scan so we cannot initialize RTT.
-                tracing::debug!(
-                    "ELF file has no RTT block symbol, and this target does not support automatic scanning"
-                );
-                return Err(Error::NoControlBlockLocation);
-            }
-            ScanRegion::Ranges(regions) => {
-                tracing::debug!("Scanning regions: {:#010x?}", region);
-                regions
-            }
+        let ranges = match Self::scan_plan(target, region)? {
+            ScanPlan::At(addr) => return Ok(addr),
+            ScanPlan::Search(ranges) => ranges,
         };
 
         let mut instances = ranges
             .into_iter()
-            .filter_map(|range| {
-                let range_len = range.end.checked_sub(range.start)?;
-                let Ok(range_len) = usize::try_from(range_len) else {
-                    // FIXME: This is not ideal because it means that we
-                    // won't consider a >4GiB region if probe-rs is running
-                    // on a 32-bit host, but it would be relatively unusual
-                    // to use a 32-bit host to debug a 64-bit target.
-                    tracing::warn!("Region too long ({} bytes), ignoring", range_len);
-                    return None;
-                };
-
-                let mut mem = vec![0; range_len];
-                memory.read(range.start, &mut mem).ok()?;
-
-                let offset = mem
-                    .windows(Self::RTT_ID.len())
-                    .position(|w| w == Self::RTT_ID)?;
-
-                let target_ptr = range.start + offset as u64;
-
-                Some(target_ptr)
-            })
+            .filter_map(|range| Self::id_matches(memory, range)?.ok()?.first().copied())
             .collect::<Vec<_>>();
 
         match instances.len() {
@@ -492,6 +494,70 @@ impl Rtt {
             1 => Ok(instances.remove(0)),
             _ => Err(Error::MultipleControlBlocksFound(instances)),
         }
+    }
+
+    /// The address or ranges `region` names for `target`
+    fn scan_plan(target: &RttTarget, region: &ScanRegion) -> Result<ScanPlan, Error> {
+        match region {
+            ScanRegion::Exact(addr) => {
+                tracing::debug!("Scanning at exact address: {:#010x}", addr);
+
+                Ok(ScanPlan::At(*addr))
+            }
+            ScanRegion::Ram => {
+                tracing::debug!("Scanning whole RAM");
+
+                Ok(ScanPlan::Search(
+                    target
+                        .memory_regions
+                        .iter()
+                        .filter_map(MemoryRegion::as_ram_region)
+                        .filter(|r| !r.is_alias)
+                        .map(|r| r.range.clone())
+                        .collect(),
+                ))
+            }
+            ScanRegion::Ranges(regions) if regions.is_empty() => {
+                // We have no regions to scan so we cannot initialize RTT.
+                tracing::debug!(
+                    "ELF file has no RTT block symbol, and this target does not support automatic scanning"
+                );
+                Err(Error::NoControlBlockLocation)
+            }
+            ScanRegion::Ranges(regions) => {
+                tracing::debug!("Scanning regions: {:#010x?}", region);
+                Ok(ScanPlan::Search(regions.clone()))
+            }
+        }
+    }
+
+    /// Reads `range` once and returns every RTT ID offset in it, in address order. Returns `None`
+    /// for a range that is left out, and `Some(Err(_))` when the range read fails.
+    fn id_matches(
+        memory: &mut impl MemoryInterface,
+        range: Range<u64>,
+    ) -> Option<Result<Vec<u64>, crate::Error>> {
+        let range_len = range.end.checked_sub(range.start)?;
+        let Ok(range_len) = usize::try_from(range_len) else {
+            // FIXME: This is not ideal because it means that we
+            // won't consider a >4GiB region if probe-rs is running
+            // on a 32-bit host, but it would be relatively unusual
+            // to use a 32-bit host to debug a 64-bit target.
+            tracing::warn!("Region too long ({} bytes), ignoring", range_len);
+            return None;
+        };
+
+        let mut mem = vec![0; range_len];
+        if let Err(error) = memory.read(range.start, &mut mem) {
+            return Some(Err(error));
+        }
+
+        Some(Ok(mem
+            .windows(Self::RTT_ID.len())
+            .enumerate()
+            .filter(|(_, w)| *w == Self::RTT_ID)
+            .map(|(offset, _)| range.start + offset as u64)
+            .collect()))
     }
 
     /// Clear a potentially stale RTT control block at the given scan region.
@@ -567,6 +633,12 @@ impl Rtt {
     pub fn control_block_size() -> usize {
         RttControlBlockHeader::minimal_header_size()
     }
+}
+
+/// Named address or ranges to search for the RTT ID
+enum ScanPlan {
+    At(u64),
+    Search(Vec<Range<u64>>),
 }
 
 /// Used to specify which memory regions to scan for the RTT control block.
@@ -700,6 +772,9 @@ pub fn try_attach_to_rtt_shared(
         timeout,
     )
 }
+
+#[cfg(test)]
+mod scan_tests;
 
 #[cfg(test)]
 mod test {
