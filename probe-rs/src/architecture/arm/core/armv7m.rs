@@ -2,7 +2,10 @@
 
 use super::{
     CortexMState, Dfsr,
-    cortex_m::{Mvfr0, clear_step_before_reset, enable_halting_debug, exit_halt, set_vector_catch},
+    cortex_m::{
+        Mvfr0, SLEEPING_HALT_TIMEOUT, clear_step_before_reset, enable_halting_debug, exit_halt,
+        set_vector_catch,
+    },
     dwt_watchpoint::{self, watchpoint_registers},
     registers::cortex_m::{
         CORTEX_M_CORE_REGISTERS, CORTEX_M_WITH_FP_CORE_REGISTERS, FP, PC, RA, SP,
@@ -885,7 +888,7 @@ impl CoreInterface for Armv7m<'_> {
         Ok(())
     }
 
-    fn reset_and_halt(&mut self, _timeout: Duration) -> Result<CoreInformation, Error> {
+    fn reset_and_halt(&mut self, timeout: Duration) -> Result<CoreInformation, Error> {
         // Set the vc_corereset bit in the DEMCR register.
         // This will halt the core after reset.
         self.reset_catch_set()?;
@@ -904,7 +907,7 @@ impl CoreInterface for Armv7m<'_> {
         // Some processors may not enter the halt state immediately after clearing the reset state.
         // Particularly: on PSOC 6, vector catch takes effect after the core's boot ROM finishes
         // executing, when jumping to the reset vector of the user application.
-        match self.wait_for_core_halted(Duration::from_millis(100)) {
+        match self.wait_for_core_halted(timeout) {
             Ok(()) => (),
             Err(Error::Arm(ArmError::Timeout)) if self.status()? == CoreStatus::Sleeping => {
                 // On PSOC 6, if no application is loaded in flash, or if this core is waiting for
@@ -912,7 +915,7 @@ impl CoreInterface for Armv7m<'_> {
                 tracing::warn!(
                     "reset_and_halt timed out and core is sleeping; assuming core is quiescent"
                 );
-                self.halt(Duration::from_millis(100))?;
+                self.halt(SLEEPING_HALT_TIMEOUT)?;
             }
             Err(e) => return Err(e),
         }

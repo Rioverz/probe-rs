@@ -25,6 +25,8 @@ pub(crate) mod instructions;
 #[cfg(test)]
 pub(crate) mod mock;
 pub mod registers;
+#[cfg(test)]
+mod reset_halt_tests;
 
 /// Core information data which is downloaded from the target, represents its state and can be used for debugging.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -12,6 +12,9 @@ use crate::{
 };
 use std::time::{Duration, Instant};
 
+/// The halt wait of a core found sleeping after a reset and halt timed out.
+pub(crate) const SLEEPING_HALT_TIMEOUT: Duration = Duration::from_millis(100);
+
 memory_mapped_bitfield_register! {
     pub struct Vtor(pub u32);
     0xE000_ED08, "VTOR",
