@@ -1880,8 +1880,14 @@ fn is_wait_error(e: &StlinkError) -> bool {
 /// The number of attempts of a transfer that the probe answers with WAIT.
 pub const WAIT_RETRY_ATTEMPTS: u32 = 13;
 
-/// The sleep after the first WAIT. It doubles after each later one.
+/// The sleep after the first WAIT. It doubles after each later one, and the last attempt
+/// has none.
 pub const WAIT_RETRY_FIRST_BACKOFF: Duration = Duration::from_micros(100);
+
+/// The sleep after WAIT attempt `attempt`, none after the last attempt.
+fn wait_retry_backoff(attempt: u32) -> Option<Duration> {
+    (attempt + 1 < WAIT_RETRY_ATTEMPTS).then(|| WAIT_RETRY_FIRST_BACKOFF * (1 << attempt))
+}
 
 fn retry_on_wait<R>(mut f: impl FnMut() -> Result<R, StlinkError>) -> Result<R, StlinkError> {
     let mut last_err = None;
@@ -1898,8 +1904,9 @@ fn retry_on_wait<R>(mut f: impl FnMut() -> Result<R, StlinkError>) -> Result<R, 
             }
         }
 
-        // Sleep with exponential backoff.
-        thread::sleep(WAIT_RETRY_FIRST_BACKOFF * (1 << attempt));
+        if let Some(backoff) = wait_retry_backoff(attempt) {
+            thread::sleep(backoff);
+        }
     }
 
     tracing::warn!("too many retries, giving up");
@@ -2092,5 +2099,42 @@ mod test {
         assert!(is_wait_error(&StlinkError::CommandFailed(
             Status::SwdApWait
         )));
+    }
+
+    #[test]
+    fn a_wait_on_every_attempt_retries_the_attempt_count_then_fails() {
+        let mut calls = 0;
+        let result: Result<(), StlinkError> = retry_on_wait(|| {
+            calls += 1;
+            Err(StlinkError::CommandFailed(Status::SwdDpWait))
+        });
+        assert_eq!(calls, WAIT_RETRY_ATTEMPTS);
+        assert!(matches!(
+            result,
+            Err(StlinkError::CommandFailed(Status::SwdDpWait))
+        ));
+    }
+
+    #[test]
+    fn the_wait_backoff_doubles_and_ends_before_the_last_attempt() {
+        assert_eq!(wait_retry_backoff(0), Some(WAIT_RETRY_FIRST_BACKOFF));
+        assert_eq!(wait_retry_backoff(1), Some(WAIT_RETRY_FIRST_BACKOFF * 2));
+        assert!(wait_retry_backoff(WAIT_RETRY_ATTEMPTS - 2).is_some());
+        assert_eq!(wait_retry_backoff(WAIT_RETRY_ATTEMPTS - 1), None);
+    }
+
+    #[test]
+    fn a_wait_then_ok_calls_twice_and_returns_the_ok() {
+        let mut calls = 0;
+        let result = retry_on_wait(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(StlinkError::CommandFailed(Status::SwdApWait))
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(calls, 2);
+        assert!(matches!(result, Ok(7)));
     }
 }
