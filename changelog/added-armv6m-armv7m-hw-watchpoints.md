@@ -1,0 +1,1 @@
+Added hardware data watchpoints on ARMv6-M and ARMv7-M cores (`Core::set_hw_watchpoint`, `clear_hw_watchpoint`, `clear_all_hw_watchpoints`, `Session::clear_all_hw_watchpoints`). A dropped session clears them.

@@ -3,13 +3,14 @@
 use super::{
     CortexMState, Dfsr,
     cortex_m::{clear_step_before_reset, enable_halting_debug, exit_halt, set_vector_catch},
+    dwt_watchpoint::{self, watchpoint_registers},
     registers::cortex_m::*,
 };
 use crate::{
     Architecture, BreakpointCause, CoreInformation, CoreInterface, CoreRegister, CoreStatus,
     CoreType, HaltReason, InstructionSet, MemoryInterface, MemoryMappedRegister,
     architecture::arm::{ArmError, memory::ArmMemoryInterface, sequences::ArmDebugSequence},
-    core::{CoreRegisters, RegisterId, RegisterValue, VectorCatchCondition},
+    core::{CoreRegisters, RegisterId, RegisterValue, VectorCatchCondition, WatchpointAccess},
     error::Error,
     memory::{CoreMemoryInterface, valid_32bit_address},
 };
@@ -856,6 +857,36 @@ impl CoreInterface for Armv6m<'_> {
         Ok(())
     }
 
+    fn available_watchpoint_units(&mut self) -> Result<u32, Error> {
+        dwt_watchpoint::enable_dwt(&mut *self.memory)?;
+        dwt_watchpoint::units(&mut *self.memory)
+    }
+
+    fn hw_watchpoints(&mut self) -> Result<Vec<Option<u64>>, Error> {
+        let units = self.available_watchpoint_units()?;
+        dwt_watchpoint::in_use(&mut *self.memory, units)
+    }
+
+    fn set_hw_watchpoint(
+        &mut self,
+        unit_index: usize,
+        addr: u64,
+        access: WatchpointAccess,
+    ) -> Result<(), Error> {
+        let registers = watchpoint_registers(valid_32bit_address(addr)?, access)?;
+        dwt_watchpoint::enable_dwt(&mut *self.memory)?;
+        dwt_watchpoint::write(&mut *self.memory, unit_index, registers)
+    }
+
+    fn clear_hw_watchpoint(&mut self, unit_index: usize) -> Result<(), Error> {
+        dwt_watchpoint::clear(&mut *self.memory, unit_index)
+    }
+
+    fn clear_all_hw_watchpoints(&mut self) -> Result<(), Error> {
+        let units = self.available_watchpoint_units()?;
+        dwt_watchpoint::clear_all(&mut *self.memory, units)
+    }
+
     fn registers(&self) -> &'static CoreRegisters {
         &CORTEX_M_CORE_REGISTERS
     }
@@ -944,5 +975,92 @@ impl CoreMemoryInterface for Armv6m<'_> {
     }
     fn memory_mut(&mut self) -> &mut dyn MemoryInterface<Self::ErrorType> {
         self.memory.as_mut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(feature = "builtin-targets")]
+    use crate::Core;
+    #[cfg(feature = "builtin-targets")]
+    use crate::architecture::arm::core::dwt_watchpoint::test_support::{
+        DWT_CTRL, TWO_COMPARATORS, builtin_target, function,
+    };
+    use crate::architecture::arm::{
+        core::dwt_watchpoint::test_support::{ADDRESS, DEMCR, expect_set},
+        core::mock::MockProbe,
+        sequences::DefaultArmSequence,
+    };
+
+    // DEMCR.DWTENA, ARMv6-M ARM (DDI 0419E) C1.6.5
+    const DWTENA: u32 = 1 << 24;
+    #[cfg(feature = "builtin-targets")]
+    const TARGET: &str = "STM32F072RB";
+
+    fn armv6m(probe: MockProbe, state: &mut CortexMState) -> Armv6m<'_> {
+        state.initialize();
+        Armv6m::new(Box::new(probe), state, DefaultArmSequence::create()).unwrap()
+    }
+
+    #[cfg(feature = "builtin-targets")]
+    #[test]
+    fn watchpoint_set_through_core_lists_then_sets_a_free_unit() {
+        let mut probe = MockProbe::new(0);
+        probe.expected_read(DEMCR, DWTENA);
+        probe.expected_read(DWT_CTRL, TWO_COMPARATORS);
+        probe.expected_read(function(0), 0);
+        probe.expected_read(function(1), 0);
+        probe.expected_read(DEMCR, DWTENA);
+        expect_set(&mut probe, 0, ADDRESS, 0b0110);
+        let mut state = CortexMState::new();
+        let target = builtin_target(TARGET);
+        let mut core = Core::new(0, "main", &target, armv6m(probe, &mut state));
+
+        core.set_hw_watchpoint(ADDRESS.into(), WatchpointAccess::Write)
+            .unwrap();
+    }
+
+    #[cfg(feature = "builtin-targets")]
+    #[test]
+    fn watchpoint_clear_all_through_core_sets_dwtena_and_disables_every_unit() {
+        let mut probe = MockProbe::new(0);
+        probe.expected_read(DEMCR, 0);
+        probe.expected_write(DEMCR, DWTENA);
+        probe.expected_read(DWT_CTRL, TWO_COMPARATORS);
+        probe.expected_write(function(0), 0);
+        probe.expected_write(function(1), 0);
+        let mut state = CortexMState::new();
+        let target = builtin_target(TARGET);
+        let mut core = Core::new(0, "main", &target, armv6m(probe, &mut state));
+
+        core.clear_all_hw_watchpoints().unwrap();
+    }
+
+    #[test]
+    fn watchpoint_set_with_dwtena_clear_enables_the_dwt_first() {
+        let mut probe = MockProbe::new(0);
+        probe.expected_read(DEMCR, 0);
+        probe.expected_write(DEMCR, DWTENA);
+        expect_set(&mut probe, 0, ADDRESS, 0b0110);
+        let mut state = CortexMState::new();
+
+        armv6m(probe, &mut state)
+            .set_hw_watchpoint(0, ADDRESS.into(), WatchpointAccess::Write)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_watchpoint_watches_one_aligned_word_for_its_access() {
+        for (access, function) in [
+            (WatchpointAccess::Read, 0b0101),
+            (WatchpointAccess::Write, 0b0110),
+            (WatchpointAccess::ReadWrite, 0b0111),
+        ] {
+            assert_eq!(
+                watchpoint_registers(0x2000_0100, access).unwrap(),
+                (0x2000_0100, 2, function)
+            );
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! Types and functions for interacting with CoreSight Components
 
-mod dwt;
+pub(crate) mod dwt;
 mod itm;
 mod scs;
 mod swo;
