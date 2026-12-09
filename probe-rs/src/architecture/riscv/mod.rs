@@ -337,6 +337,8 @@ impl<'state, X: XlenMode> RiscvCore<'state, X> {
     fn resume_core(&mut self) -> Result<(), Error> {
         self.state.semihosting_command = None;
         self.interface.resume_core()?;
+        // A resume ends the halt the PC write was for.
+        self.state.pc_written = false;
         Ok(())
     }
 
@@ -520,9 +522,6 @@ impl<X: XlenMode> CoreInterface for RiscvCore<'_, X> {
             let reason = match dcsr.cause() {
                 // An ebreak instruction was hit
                 1 => {
-                    // The chip initiated this halt, therefore we need to
-                    // update pc_written state
-                    self.state.pc_written = false;
                     if let Some(cmd) = self.check_for_semihosting()? {
                         HaltReason::Breakpoint(BreakpointCause::Semihosting(cmd))
                     } else {
@@ -589,6 +588,7 @@ impl<X: XlenMode> CoreInterface for RiscvCore<'_, X> {
         // Chip reset clears hardware breakpoint state
         self.state.hw_breakpoints_enabled = false;
         self.on_halted()?;
+        self.state.pc_written = false;
         let pc = self.interface.read_csr(0x7b1)?;
         Ok(CoreInformation { pc })
     }

@@ -451,8 +451,6 @@ impl CoreInterface for Xtensa<'_> {
 
             let mut reason = debug_cause.halt_reason();
             if reason == HaltReason::Breakpoint(BreakpointCause::Software) {
-                // The chip initiated this halt, therefore we need to update pc_written state
-                self.state.pc_written = false;
                 // Check if the breakpoint is a semihosting call
                 if let Some(cmd) = self.check_for_semihosting()? {
                     reason = HaltReason::Breakpoint(BreakpointCause::Semihosting(cmd));
@@ -475,7 +473,10 @@ impl CoreInterface for Xtensa<'_> {
 
     fn run(&mut self) -> Result<(), Error> {
         self.skip_breakpoint()?;
-        Ok(self.interface.resume_core()?)
+        self.interface.resume_core()?;
+        // A resume ends the halt the PC write was for.
+        self.state.pc_written = false;
+        Ok(())
     }
 
     fn reset(&mut self) -> Result<(), Error> {
