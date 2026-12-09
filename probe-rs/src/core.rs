@@ -536,8 +536,10 @@ impl<'probe> Core<'probe> {
     /// Also used as a helper function in [`Session::drop`](crate::session::Session).
     #[tracing::instrument(skip(self))]
     pub fn clear_all_hw_breakpoints(&mut self) -> Result<(), Error> {
-        for breakpoint in (self.inner.hw_breakpoints()?).into_iter().flatten() {
-            self.clear_hw_breakpoint(breakpoint)?
+        for (unit_index, breakpoint) in self.inner.hw_breakpoints()?.into_iter().enumerate() {
+            if breakpoint.is_some() {
+                self.inner.clear_hw_breakpoint(unit_index)?;
+            }
         }
         Ok(())
     }
