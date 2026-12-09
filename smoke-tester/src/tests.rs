@@ -19,6 +19,9 @@ use crate::{
     skip_test,
 };
 
+/// Set this variable to flash with verify on.
+const VERIFY_ENV: &str = "SMOKE_TESTER_FLASH_VERIFY";
+
 #[smoke_tester_macros::test(core)]
 pub fn test_register_read(_dut_definition: &DutDefinition, core: &mut Core) -> TestResult {
     println!("Testing register read...");
@@ -307,6 +310,7 @@ pub fn test_flashing(dut_definition: &DutDefinition, session: &mut Session) -> T
     let mut timer = FlashTimer::default();
 
     let mut options = DownloadOptions::default();
+    options.verify = std::env::var_os(VERIFY_ENV).is_some();
     options.progress = FlashProgress::new(|event| {
         log::debug!("Flash Event: {event:?}");
         print!(".");
@@ -332,6 +336,10 @@ pub fn test_flashing(dut_definition: &DutDefinition, session: &mut Session) -> T
     println!("Total time for flashing: {:.2?}", start_time.elapsed());
 
     println!("Finished flashing");
+
+    if let Some(gap) = timer.largest_verify_gap() {
+        println!("Largest verify progress gap: {gap:.2?}");
+    }
 
     timer.record(&mut recorder)?;
 

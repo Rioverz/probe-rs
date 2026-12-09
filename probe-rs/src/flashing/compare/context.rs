@@ -1,10 +1,12 @@
 //! The target state that the compare backends share.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::Purpose;
 use crate::flashing::error::has_cause;
-use crate::flashing::{ActiveFlasher, FlashAlgorithm, FlashError, FlashProgress, Flasher, Verify};
+use crate::flashing::{
+    ActiveFlasher, FlashAlgorithm, FlashError, FlashProgress, Flasher, ProgressOperation, Verify,
+};
 use crate::probe::DebugProbeError;
 use crate::probe::stlink::StlinkError;
 use crate::{Core, Session};
@@ -23,6 +25,7 @@ pub struct CompareContext<'a> {
     core_index: usize,
     flasher: Option<&'a mut Flasher>,
     progress: FlashProgress<'static>,
+    read_progress: ReadProgress<'a>,
     initialized: bool,
     start_failed: bool,
     faulted: bool,
@@ -48,9 +51,35 @@ impl<'a> CompareContext<'a> {
             core_index,
             flasher,
             progress: FlashProgress::empty(),
+            // Chain run sets handler and operation before any backend
+            read_progress: ReadProgress::new(FlashProgress::empty(), ProgressOperation::Verify),
             initialized: false,
             start_failed: false,
             faulted: false,
+        }
+    }
+
+    /// Returns a context with the progress handler of the run, for the reads of a backend.
+    pub(crate) fn reporting_to<'b>(
+        self,
+        progress: &'b mut FlashProgress<'_>,
+        operation: ProgressOperation,
+    ) -> CompareContext<'b>
+    where
+        'a: 'b,
+    {
+        CompareContext {
+            session: self.session,
+            core_index: self.core_index,
+            flasher: self.flasher,
+            progress: self.progress,
+            read_progress: ReadProgress::new(
+                FlashProgress::new(move |event| progress.emit(event)),
+                operation,
+            ),
+            initialized: self.initialized,
+            start_failed: self.start_failed,
+            faulted: self.faulted,
         }
     }
 
@@ -70,8 +99,26 @@ impl<'a> CompareContext<'a> {
     /// If an earlier backend initialized the flash algorithm, this calls `UnInit` first, and
     /// returns its error.
     pub fn core(&mut self) -> Result<Core<'_>, FlashError> {
-        let core_index = self.core_index;
-        self.session()?.core(core_index).map_err(FlashError::Core)
+        self.core_and_progress().map(|(core, _)| core)
+    }
+
+    /// Returns the core and the read reporter, after `UnInit`.
+    pub(crate) fn core_and_progress(
+        &mut self,
+    ) -> Result<(Core<'_>, &mut ReadProgress<'a>), FlashError> {
+        // Call UnInit and invalidate algorithm code
+        self.session()?;
+
+        let core = self
+            .session
+            .core(self.core_index)
+            .map_err(FlashError::Core)?;
+        Ok((core, &mut self.read_progress))
+    }
+
+    /// Returns the read reporter.
+    pub(crate) fn read_progress(&mut self) -> &mut ReadProgress<'a> {
+        &mut self.read_progress
     }
 
     /// Returns the flash algorithm of this compare, without loading it.
@@ -81,6 +128,13 @@ impl<'a> CompareContext<'a> {
 
     /// Returns the flash algorithm, loaded and initialized for [`Verify`].
     pub(crate) fn algorithm(&mut self) -> Result<ActiveFlasher<'_, 'static, Verify>, FlashError> {
+        self.algorithm_and_progress().map(|(active, _)| active)
+    }
+
+    /// Returns the initialized algorithm and the read reporter.
+    pub(crate) fn algorithm_and_progress(
+        &mut self,
+    ) -> Result<(ActiveFlasher<'_, 'static, Verify>, &mut ReadProgress<'a>), FlashError> {
         let flasher = self.flasher.as_deref_mut().expect(NO_FLASHER);
         let mut active = flasher
             .activate(self.session, &mut self.progress)
@@ -92,7 +146,7 @@ impl<'a> CompareContext<'a> {
             self.initialized = true;
         }
 
-        Ok(active)
+        Ok((active, &mut self.read_progress))
     }
 
     /// Returns `true` if the flash algorithm cannot run after a backend error.
@@ -175,6 +229,50 @@ impl<'a> CompareContext<'a> {
     }
 }
 
+/// The progress of the reads of a compare backend.
+pub(crate) struct ReadProgress<'a> {
+    progress: FlashProgress<'a>,
+    operation: ProgressOperation,
+    /// The bytes reported since the batch start.
+    reported: u64,
+    /// The time of the last event, or of the batch start.
+    last: Instant,
+}
+
+impl<'a> ReadProgress<'a> {
+    fn new(progress: FlashProgress<'a>, operation: ProgressOperation) -> Self {
+        Self {
+            progress,
+            operation,
+            reported: 0,
+            last: Instant::now(),
+        }
+    }
+
+    /// Starts the count of a new batch.
+    pub(crate) fn start_batch(&mut self) {
+        self.reported = 0;
+        self.last = Instant::now();
+    }
+
+    /// Reports the bytes done, and nothing for 0 bytes.
+    pub(crate) fn report(&mut self, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let now = Instant::now();
+        self.progress
+            .progressed(self.operation, size, now - self.last);
+        self.last = now;
+        self.reported += size;
+    }
+
+    /// The bytes reported since the batch start.
+    pub(crate) fn reported(&self) -> u64 {
+        self.reported
+    }
+}
+
 /// Returns `true` if the cause of `error` is the probe.
 fn is_probe_error(error: &FlashError) -> bool {
     has_cause(error, |cause| {
@@ -213,7 +311,53 @@ mod tests {
     use crate::architecture::arm::ArmError;
     use crate::architecture::riscv::communication_interface::RiscvError;
     use crate::architecture::xtensa::communication_interface::XtensaError;
+    use crate::flashing::ProgressEvent;
     use crate::probe::stlink::constants::Status;
+    use std::cell::RefCell;
+
+    /// Progress handler that collects its events
+    fn progress_log(log: &RefCell<Vec<ProgressEvent>>) -> FlashProgress<'_> {
+        FlashProgress::new(|event| log.borrow_mut().push(event))
+    }
+
+    /// Operation and size of each progress event, panic on other events
+    fn progressed(log: &RefCell<Vec<ProgressEvent>>) -> Vec<(ProgressOperation, u64)> {
+        log.borrow()
+            .iter()
+            .map(|event| match event {
+                ProgressEvent::Progress {
+                    operation, size, ..
+                } => (*operation, *size),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn read_progress_reports_each_size_once() {
+        for operation in [ProgressOperation::Verify, ProgressOperation::Compare] {
+            let log = RefCell::new(Vec::new());
+            let mut reads = ReadProgress::new(progress_log(&log), operation);
+
+            reads.report(100);
+            assert_eq!(progressed(&log), vec![(operation, 100)]);
+
+            reads.report(0);
+            assert_eq!(progressed(&log).len(), 1);
+
+            reads.report(28);
+            assert_eq!(reads.reported(), 128);
+
+            reads.start_batch();
+            assert_eq!(reads.reported(), 0);
+            reads.report(5);
+            assert_eq!(reads.reported(), 5);
+            assert_eq!(
+                progressed(&log),
+                vec![(operation, 100), (operation, 28), (operation, 5)]
+            );
+        }
+    }
 
     #[test]
     fn probe_errors_at_any_depth() {

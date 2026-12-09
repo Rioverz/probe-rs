@@ -9,10 +9,13 @@ pub(super) fn read_after_blank_check(
     context: &mut CompareContext<'_>,
     checks: &mut [SectorCheck<'_>],
 ) -> Result<(), FlashError> {
-    let mut active = context.algorithm()?;
+    let (mut active, progress) = context.algorithm_and_progress()?;
     for check in checks {
         let outcome = compare_after_blank_check(&mut active, check, |active| {
-            check.compare_read_back(|address, data| active.read_flash(address, data))
+            check.compare_read_back(
+                |address, data| active.read_flash(address, data),
+                |size| progress.report(size),
+            )
         })?;
         check.set_outcome(outcome);
     }

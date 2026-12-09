@@ -2,6 +2,9 @@
 //!
 //! Set `SMOKE_TESTER_BENCH_OUT` to a file path to record results. The results are appended to the
 //! file as JSON lines.
+//!
+//! Set `SMOKE_TESTER_FLASH_VERIFY` to flash with verify on in the flashing test. The results then
+//! include the largest gap before a verify progress event.
 
 use std::{
     collections::BTreeMap,
@@ -110,6 +113,9 @@ struct Phase {
 #[derive(Default)]
 pub struct FlashTimer {
     phases: BTreeMap<&'static str, Phase>,
+    /// The verify start, then the last verify progress.
+    verify_mark: Option<Instant>,
+    largest_verify_gap: Option<Duration>,
 }
 
 impl FlashTimer {
@@ -121,12 +127,26 @@ impl FlashTimer {
             } => self.phase(*operation).bytes += total,
             ProgressEvent::Started(operation) => {
                 self.phase(*operation).started = Some(Instant::now());
+                if *operation == ProgressOperation::Verify {
+                    self.verify_mark = Some(Instant::now());
+                }
             }
             ProgressEvent::Finished(operation) => {
                 let phase = self.phase(*operation);
                 if let Some(started) = phase.started.take() {
                     phase.time += started.elapsed();
                 }
+            }
+            ProgressEvent::Progress {
+                operation: ProgressOperation::Verify,
+                ..
+            } => {
+                let now = Instant::now();
+                if let Some(mark) = self.verify_mark {
+                    let gap = now - mark;
+                    self.largest_verify_gap = self.largest_verify_gap.max(Some(gap));
+                }
+                self.verify_mark = Some(now);
             }
             _ => {}
         }
@@ -142,6 +162,11 @@ impl FlashTimer {
             ProgressOperation::Ram => "ram_load",
         };
         self.phases.entry(metric).or_default()
+    }
+
+    /// The largest gap before a verify progress event.
+    pub fn largest_verify_gap(&self) -> Option<Duration> {
+        self.largest_verify_gap
     }
 
     /// Record the throughput of each finished operation with a known size, in bytes per second.

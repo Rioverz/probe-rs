@@ -37,11 +37,12 @@ impl FlashCompare for ReadBackCore {
             return read_after_blank_check(context, checks);
         }
 
-        let mut core = context.core()?;
+        let (mut core, progress) = context.core_and_progress()?;
         for check in checks {
-            let outcome = check.compare_read_back(|address, data| {
-                core.read(address, data).map_err(FlashError::Core)
-            })?;
+            let outcome = check.compare_read_back(
+                |address, data| core.read(address, data).map_err(FlashError::Core),
+                |size| progress.report(size),
+            )?;
             check.set_outcome(outcome);
         }
 

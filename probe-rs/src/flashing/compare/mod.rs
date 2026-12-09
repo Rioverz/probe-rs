@@ -15,7 +15,6 @@ pub use context::CompareContext;
 use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
 
 use cmsis_verify::CmsisVerifyCompare;
 use read_back::ReadBackCore;
@@ -27,6 +26,11 @@ use crate::config::NvmRegion;
 use crate::flashing::{
     FlashError, FlashLayout, FlashProgress, Flasher, HostSideFlasher, ProgressOperation,
 };
+
+/// The largest read of a read-back compare.
+///
+/// One read ends well inside the flash step at the lowest probe clock.
+const READ_CHUNK: usize = 4096;
 
 /// One erase sector, and the content that it must hold.
 #[derive(Debug)]
@@ -113,34 +117,62 @@ impl<'a> SectorCheck<'a> {
     }
 
     /// Compares the flash contents that `read` reads back with this check.
+    ///
+    /// `report` is called after each read with that read's share of the progress size.
     pub(crate) fn compare_read_back<E>(
         &self,
         mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+        mut report: impl FnMut(u64),
     ) -> Result<CompareOutcome, E> {
-        if let Some(content) = self.sector_content() {
-            let mut read_back = vec![0; content.len()];
-            read(self.sector.start, &mut read_back)?;
+        let content = self.sector_content();
+        let pieces = match &content {
+            Some(content) => vec![(self.sector.start, content.as_slice())],
+            None => self.expected.clone(),
+        };
+        let total = pieces
+            .iter()
+            .map(|(_, data)| data.len() as u64)
+            .sum::<u64>();
 
-            // On ECC flash, a written word can read as erased, so a read cannot show that a
-            // sector is empty.
-            let outcome = if read_back == content {
-                CompareOutcome::Match
-            } else {
-                CompareOutcome::Mismatch
-            };
-            return Ok(outcome);
-        }
+        let mut done = 0;
+        let mut read_back = vec![0; READ_CHUNK];
+        for (address, data) in pieces {
+            for (index, chunk) in data.chunks(READ_CHUNK).enumerate() {
+                let read_back = &mut read_back[..chunk.len()];
+                read(address + (index * READ_CHUNK) as u64, read_back)?;
 
-        for &(address, data) in &self.expected {
-            let mut read_back = vec![0; data.len()];
-            read(address, &mut read_back)?;
-            if read_back != data {
-                return Ok(CompareOutcome::Mismatch);
+                let before = done;
+                done += chunk.len() as u64;
+                report(read_share(self.progress_size, total, before, done));
+
+                if read_back != chunk {
+                    return Ok(CompareOutcome::Mismatch);
+                }
             }
         }
 
+        // On ECC flash, a written word can read as erased, so a read cannot show that a
+        // sector is empty.
         Ok(CompareOutcome::Match)
     }
+}
+
+/// Returns the progress share of the bytes read from `before` to `after`.
+///
+/// The shares of all reads add up to the progress size.
+fn read_share(progress_size: u64, total: u64, before: u64, after: u64) -> u64 {
+    let part = |bytes: u64| u128::from(progress_size) * u128::from(bytes) / u128::from(total);
+    (part(after) - part(before)) as u64
+}
+
+/// Returns the progress left for the end of the batch after the reads reported theirs.
+fn batch_rest(checks: &[SectorCheck<'_>], reported: u64) -> u64 {
+    checks
+        .iter()
+        .filter(|check| check.outcome.is_some())
+        .map(|check| check.progress_size)
+        .sum::<u64>()
+        .saturating_sub(reported)
 }
 
 /// The content of the bytes of a sector that the image does not cover.
@@ -333,9 +365,10 @@ impl<'a> CompareChain<'a> {
             backends,
             layouts,
             erased,
-            mut context,
+            context,
             purpose,
         } = self;
+        let mut context = context.reporting_to(progress, purpose.progress());
 
         let mut regions = layouts
             .iter()
@@ -357,7 +390,7 @@ impl<'a> CompareChain<'a> {
 
         for backend in &backends {
             for region in &mut regions {
-                region.run(backend.as_ref(), &mut context, progress, purpose)?;
+                region.run(backend.as_ref(), &mut context, purpose)?;
             }
         }
         context.finish(purpose)?;
@@ -479,7 +512,6 @@ impl<'a> RegionCompare<'a> {
         &mut self,
         backend: &dyn FlashCompare,
         context: &mut CompareContext<'_>,
-        progress: &mut FlashProgress<'_>,
         purpose: Purpose,
     ) -> Result<(), FlashError> {
         let region = self.region;
@@ -490,7 +522,7 @@ impl<'a> RegionCompare<'a> {
                 return Ok(());
             }
 
-            let started = Instant::now();
+            context.read_progress().start_batch();
             if let Err(error) = backend.compare(context, region, batch) {
                 context.absorb(error, purpose)?;
                 for check in batch.iter_mut() {
@@ -506,14 +538,9 @@ impl<'a> RegionCompare<'a> {
                 );
             }
 
-            let done = batch
-                .iter()
-                .filter(|check| check.outcome.is_some())
-                .map(|check| check.progress_size)
-                .sum::<u64>();
-            if done > 0 {
-                progress.progressed(purpose.progress(), done, started.elapsed());
-            }
+            let reads = context.read_progress();
+            let rest = batch_rest(batch, reads.reported());
+            reads.report(rest);
 
             Ok(())
         })
@@ -570,6 +597,8 @@ impl<'a> RegionCompare<'a> {
 mod tests {
     use probe_rs_target::{FlashProperties, SectorDescription};
 
+    use std::cell::RefCell;
+
     use super::*;
     use crate::flashing::FlashBuilder;
 
@@ -600,7 +629,7 @@ mod tests {
         page_size: u32,
         sector_size: u64,
     ) -> FlashLayout {
-        let range = 0..u64::from(page_size.max(0x4000));
+        let range = 0..u64::from(page_size.max(0x4000)).max(sector_size);
         let props = FlashProperties {
             address_range: range.clone(),
             page_size,
@@ -816,20 +845,20 @@ mod tests {
 
         let mut flash = vec![ERASED; 0x1000];
         assert_eq!(
-            checks[0].compare_read_back(read_from(&flash)),
+            checks[0].compare_read_back(read_from(&flash), |_| {}),
             Ok(CompareOutcome::Mismatch)
         );
 
         flash[0x10..0x12].copy_from_slice(&[1, 2]);
         assert_eq!(
-            checks[0].compare_read_back(read_from(&flash)),
+            checks[0].compare_read_back(read_from(&flash), |_| {}),
             Ok(CompareOutcome::Match)
         );
 
         // An old byte outside the image needs an erase.
         flash[0x800] = 0;
         assert_eq!(
-            checks[0].compare_read_back(read_from(&flash)),
+            checks[0].compare_read_back(read_from(&flash), |_| {}),
             Ok(CompareOutcome::Mismatch)
         );
     }
@@ -842,14 +871,179 @@ mod tests {
         let mut flash = vec![0; 0x1000];
         flash[0x10..0x12].copy_from_slice(&[1, 2]);
         assert_eq!(
-            checks[0].compare_read_back(read_from(&flash)),
+            checks[0].compare_read_back(read_from(&flash), |_| {}),
             Ok(CompareOutcome::Match)
         );
 
         flash[0x11] = 0;
         assert_eq!(
-            checks[0].compare_read_back(read_from(&flash)),
+            checks[0].compare_read_back(read_from(&flash), |_| {}),
             Ok(CompareOutcome::Mismatch)
+        );
+    }
+
+    /// One step of a read-back compare
+    #[derive(Debug, PartialEq)]
+    enum Step {
+        Read(u64, usize),
+        Report(u64),
+    }
+
+    /// Compares a check with simulated flash and logs the reads and reports.
+    ///
+    /// `fail_at` is the index of the read that fails, counted from 0.
+    fn read_log(
+        check: &SectorCheck<'_>,
+        flash: &[u8],
+        fail_at: Option<usize>,
+    ) -> (Result<CompareOutcome, ()>, Vec<Step>) {
+        let log = RefCell::new(Vec::new());
+        let mut read = read_from(flash);
+        let mut reads = 0;
+        let outcome = check.compare_read_back(
+            |address, data| {
+                log.borrow_mut().push(Step::Read(address, data.len()));
+                reads += 1;
+                if fail_at == Some(reads - 1) {
+                    return Err(());
+                }
+                read(address, data)
+            },
+            |size| log.borrow_mut().push(Step::Report(size)),
+        );
+        (outcome, log.into_inner())
+    }
+
+    fn reported(steps: &[Step]) -> u64 {
+        steps
+            .iter()
+            .map(|step| match step {
+                Step::Report(size) => *size,
+                Step::Read(..) => 0,
+            })
+            .sum()
+    }
+
+    /// Number of reads, each followed by its report
+    fn alternating_reads(steps: &[Step]) -> usize {
+        for pair in steps.chunks(2) {
+            assert!(
+                matches!(pair, [Step::Read(_, len), Step::Report(_)] if *len <= READ_CHUNK),
+                "{pair:?}"
+            );
+        }
+        steps.len() / 2
+    }
+
+    const SECTOR_128K: u64 = 0x20000;
+
+    /// Image that fills one 128 KiB sector
+    fn full_sector_image() -> Vec<u8> {
+        vec![0x5a; SECTOR_128K as usize]
+    }
+
+    #[test]
+    fn read_back_reports_after_each_read() {
+        let image = full_sector_image();
+        let flash = image.clone();
+
+        for (page_size, outside, expected_reads) in [
+            (0x400, Outside::Any, 128),
+            (0x8000, Outside::Any, 32),
+            (0x400, Outside::Erased(ERASED), 32),
+        ] {
+            let layout = layout_with_geometry(&[(0, &image)], false, page_size, SECTOR_128K);
+            let checks = sector_checks(&layout, outside, true).collect::<Vec<_>>();
+            assert_eq!(checks.len(), 1);
+
+            let (outcome, steps) = read_log(&checks[0], &flash, None);
+
+            assert_eq!(outcome, Ok(CompareOutcome::Match));
+            assert_eq!(alternating_reads(&steps), expected_reads, "{page_size:#x}");
+            assert_eq!(reported(&steps), checks[0].progress_size);
+        }
+    }
+
+    #[test]
+    fn read_back_shares_round_to_the_progress_size() {
+        let layout = layout_with_geometry(&[(0, &[1; 0x400])], false, 0x400, 0x1800);
+        let checks = sector_checks(&layout, Outside::Erased(ERASED), true).collect::<Vec<_>>();
+        let mut flash = vec![ERASED; 0x4000];
+        flash[..0x400].fill(1);
+
+        let (outcome, steps) = read_log(&checks[0], &flash, None);
+
+        assert_eq!(outcome, Ok(CompareOutcome::Match));
+        assert_eq!(
+            steps,
+            vec![
+                Step::Read(0, 0x1000),
+                Step::Report(682),
+                Step::Read(0x1000, 0x800),
+                Step::Report(342),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_back_outcome_is_unchanged_by_chunks() {
+        let image = full_sector_image();
+        let layout = layout_with_geometry(&[(0, &image)], false, 0x8000, SECTOR_128K);
+
+        for outside in [Outside::Any, Outside::Erased(ERASED)] {
+            let checks = sector_checks(&layout, outside, true).collect::<Vec<_>>();
+            let mut flash = image.clone();
+
+            assert_eq!(
+                read_log(&checks[0], &flash, None).0,
+                Ok(CompareOutcome::Match)
+            );
+            assert_eq!(read_log(&checks[0], &flash, Some(5)).0, Err(()));
+
+            // Change last chunk only
+            flash[SECTOR_128K as usize - 1] = 0;
+            assert_eq!(
+                read_log(&checks[0], &flash, None).0,
+                Ok(CompareOutcome::Mismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn batch_rest_adds_what_the_reads_did_not_report() {
+        let image = full_sector_image();
+        let layout = layout_with_geometry(&[(0, &image)], false, 0x8000, SECTOR_128K);
+        let mut checks = sector_checks(&layout, Outside::Any, true).collect::<Vec<_>>();
+        let size = checks[0].progress_size;
+
+        // Check without outcome adds nothing
+        assert_eq!(batch_rest(&checks, 0), 0);
+
+        // All reads done
+        let (outcome, steps) = read_log(&checks[0], &image, None);
+        checks[0].set_outcome(outcome.unwrap());
+        assert_eq!(reported(&steps), size);
+        assert_eq!(batch_rest(&checks, reported(&steps)), 0);
+
+        // Mismatch at second read stops reads
+        let mut flash = image.clone();
+        flash[READ_CHUNK] = 0;
+        let (outcome, steps) = read_log(&checks[0], &flash, None);
+        assert_eq!(outcome, Ok(CompareOutcome::Mismatch));
+        assert_eq!(alternating_reads(&steps), 2);
+        assert_eq!(
+            reported(&steps) + batch_rest(&checks, reported(&steps)),
+            size
+        );
+
+        // Third read fails in a prune and check becomes mismatch
+        let (outcome, steps) = read_log(&checks[0], &image, Some(2));
+        assert_eq!(outcome, Err(()));
+        assert_eq!(reported(&steps), 2 * size / 32);
+        checks[0].set_outcome(CompareOutcome::Mismatch);
+        assert_eq!(
+            reported(&steps) + batch_rest(&checks, reported(&steps)),
+            size
         );
     }
 }
