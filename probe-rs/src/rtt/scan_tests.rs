@@ -18,6 +18,7 @@ const ID_LEN: usize = Rtt::RTT_ID.len();
 /// Mock memory with read holes, vanishing IDs and recorded writes
 struct HoleMemory {
     inner: MockMemory,
+    held: Vec<Range<u64>>,
     holes: Vec<Range<u64>>,
     vanish: Vec<u64>,
     range_read: bool,
@@ -25,10 +26,20 @@ struct HoleMemory {
 }
 
 impl HoleMemory {
-    /// Fails a read that starts in a hole
-    fn check_hole(&self, address: u64) -> Result<(), crate::Error> {
+    /// Fails a read that starts in a hole or leaves the held bytes.
+    ///
+    /// Adjacent held ranges count as one span.
+    fn check_read(&self, address: u64, len: usize) -> Result<(), crate::Error> {
         if self.holes.iter().any(|hole| hole.contains(&address)) {
             return Err(crate::Error::Other(format!("no memory at {address:#010x}")));
+        }
+        let end = address + len as u64;
+        let mut at = address;
+        while at < end {
+            let Some(range) = self.held.iter().find(|range| range.contains(&at)) else {
+                return Err(crate::Error::Other(format!("no memory at {at:#010x}")));
+            };
+            at = range.end;
         }
         Ok(())
     }
@@ -59,7 +70,7 @@ impl MemoryInterface for HoleMemory {
     }
 
     fn read_32(&mut self, address: u64, data: &mut [u32]) -> Result<(), crate::Error> {
-        self.check_hole(address)?;
+        self.check_read(address, data.as_bytes().len())?;
         self.inner.read_32(address, data)?;
         self.after_read(address, data.as_mut_bytes());
         Ok(())
@@ -70,7 +81,7 @@ impl MemoryInterface for HoleMemory {
     }
 
     fn read_8(&mut self, address: u64, data: &mut [u8]) -> Result<(), crate::Error> {
-        self.check_hole(address)?;
+        self.check_read(address, data.len())?;
         self.inner.read_8(address, data)?;
         self.after_read(address, data);
         Ok(())
@@ -123,6 +134,14 @@ fn valid_block() -> Vec<u8> {
     control_block(BUFFER, BUFFER_SIZE)
 }
 
+/// A 24-byte header with these channel counts and no table.
+fn header(up: u32, down: u32) -> Vec<u8> {
+    let mut block = Rtt::RTT_ID.to_vec();
+    block.extend_from_slice(&up.to_le_bytes());
+    block.extend_from_slice(&down.to_le_bytes());
+    block
+}
+
 fn unreachable_block() -> Vec<u8> {
     control_block(UNREACHABLE, BUFFER_SIZE)
 }
@@ -147,6 +166,16 @@ fn ram_target(ranges: &[Range<u64>]) -> RttTarget {
     }
 }
 
+/// The target with one core on each RAM region, so that neighbours join.
+fn shared_core(mut target: RttTarget) -> RttTarget {
+    for region in &mut target.memory_regions {
+        if let MemoryRegion::Ram(ram) = region {
+            ram.cores = vec!["main".to_owned()];
+        }
+    }
+    target
+}
+
 /// Zeroed RAM regions with `blocks` written in
 fn memory_with(ram: &[Range<u64>], blocks: &[(u64, Vec<u8>)]) -> HoleMemory {
     let mut inner = MockMemory::new();
@@ -162,6 +191,7 @@ fn memory_with(ram: &[Range<u64>], blocks: &[(u64, Vec<u8>)]) -> HoleMemory {
     }
     HoleMemory {
         inner,
+        held: ram.to_vec(),
         holes: Vec::new(),
         vanish: Vec::new(),
         range_read: false,
@@ -443,4 +473,153 @@ fn an_empty_range_list_has_no_control_block_location() {
         matches!(result, Err(Error::NoControlBlockLocation)),
         "{result:?}"
     );
+}
+
+// A match past the end of its RAM
+
+const RAM_END: u64 = LOW_RAM.end;
+/// A stale header whose 8-channel table needs 192 bytes past it.
+const STALE_AT: u64 = RAM_END - 64;
+
+fn stale_past_ram_end() -> HoleMemory {
+    memory_with(
+        &[LOW_RAM],
+        &[(LOW, valid_block()), (STALE_AT, header(8, 0))],
+    )
+}
+
+fn assert_corrupted(result: &Result<Rtt, Error>) {
+    assert!(
+        matches!(result, Err(Error::ControlBlockCorrupted(_))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_stale_id_whose_channel_table_passes_ram_end_is_skipped() {
+    let rtt = Rtt::attach(&mut stale_past_ram_end(), &ram_target(&[LOW_RAM])).unwrap();
+    assert_eq!(rtt.ptr(), LOW);
+}
+
+#[test]
+fn a_stale_id_past_ram_end_alone_is_corrupted() {
+    let mut memory = memory_with(&[LOW_RAM], &[(STALE_AT, header(8, 0))]);
+    assert_corrupted(&Rtt::attach(&mut memory, &ram_target(&[LOW_RAM])));
+}
+
+#[test]
+fn a_stale_id_past_ram_end_is_skipped_in_a_caller_range() {
+    let region = ScanRegion::Ranges(vec![LOW_RAM]);
+    let target = ram_target(&[LOW_RAM]);
+    let rtt = Rtt::attach_region(&mut stale_past_ram_end(), &target, &region).unwrap();
+    assert_eq!(rtt.ptr(), LOW);
+}
+
+#[test]
+fn a_64_bit_channel_table_past_ram_end_is_skipped() {
+    // 4 descriptors fit at 24 bytes each but not at 32
+    let mut memory = memory_with(
+        &[LOW_RAM],
+        &[(LOW, header(1, 0)), (RAM_END - 120, header(4, 0))],
+    );
+    let target = RttTarget {
+        is_64_bit: true,
+        ..ram_target(&[LOW_RAM])
+    };
+    let rtt = Rtt::attach(&mut memory, &target).unwrap();
+    assert_eq!(rtt.ptr(), LOW);
+}
+
+#[test]
+fn a_table_just_past_ram_end_counts_the_header() {
+    // One descriptor and the header need 48 bytes, 40 are left
+    let mut memory = memory_with(&[LOW_RAM], &[(RAM_END - 40, header(1, 0))]);
+    assert_corrupted(&Rtt::attach(&mut memory, &ram_target(&[LOW_RAM])));
+}
+
+#[test]
+fn a_stale_id_whose_header_passes_ram_end_is_skipped() {
+    let mut memory = memory_with(
+        &[LOW_RAM, HIGH_RAM],
+        &[(RAM_END - 16, Rtt::RTT_ID.to_vec()), (HIGH, valid_block())],
+    );
+    let rtt = Rtt::attach(&mut memory, &ram_target(&[LOW_RAM, HIGH_RAM])).unwrap();
+    assert_eq!(rtt.ptr(), HIGH);
+}
+
+#[test]
+fn a_header_past_ram_end_alone_names_address_and_size() {
+    let mut memory = memory_with(&[LOW_RAM], &[(RAM_END - 16, Rtt::RTT_ID.to_vec())]);
+    let result = Rtt::attach(&mut memory, &ram_target(&[LOW_RAM]));
+    let Err(Error::ControlBlockCorrupted(message)) = result else {
+        panic!("expected a corrupted control block, got {result:?}");
+    };
+    assert!(message.contains("0x20003ff0"), "{message}");
+    assert!(message.contains("needs 24 bytes"), "{message}");
+}
+
+// The bound is the RAM, at or below its end
+
+/// A block whose header ends where the second half of `LOW_RAM` starts.
+const ACROSS: u64 = LOW + 0x2000 - 24;
+
+#[test]
+fn a_block_across_two_scan_ranges_of_one_ram_validates() {
+    let mut memory = memory_with(&[LOW_RAM], &[(ACROSS, valid_block())]);
+    let region = ScanRegion::Ranges(vec![LOW..LOW + 0x2000, LOW + 0x2000..RAM_END]);
+    let rtt = Rtt::attach_region(&mut memory, &ram_target(&[LOW_RAM]), &region).unwrap();
+    assert_eq!(rtt.ptr(), ACROSS);
+}
+
+#[test]
+fn a_block_ending_at_ram_end_validates() {
+    let at = RAM_END - valid_block().len() as u64;
+    let mut memory = memory_with(&[LOW_RAM], &[(at, valid_block())]);
+    let rtt = Rtt::attach(&mut memory, &ram_target(&[LOW_RAM])).unwrap();
+    assert_eq!(rtt.ptr(), at);
+}
+
+#[test]
+fn a_block_across_two_joined_ram_regions_validates() {
+    let mut memory = memory_with(&[LOW_RAM], &[(ACROSS, valid_block())]);
+    let target = shared_core(ram_target(&[LOW..LOW + 0x2000, LOW + 0x2000..RAM_END]));
+    let rtt = Rtt::attach(&mut memory, &target).unwrap();
+    assert_eq!(rtt.ptr(), ACROSS);
+}
+
+#[test]
+fn a_block_in_the_larger_of_two_overlapping_ram_regions_validates() {
+    let mut memory = memory_with(&[LOW_RAM], &[(ACROSS, valid_block())]);
+    let target = ram_target(&[LOW..LOW + 0x2000, LOW_RAM]);
+    let rtt = Rtt::attach(&mut memory, &target).unwrap();
+    assert_eq!(rtt.ptr(), ACROSS);
+}
+
+#[test]
+fn a_block_across_two_unjoined_ram_regions_is_corrupted() {
+    let mut memory = memory_with(&[LOW_RAM], &[(ACROSS, valid_block())]);
+    let target = ram_target(&[LOW..LOW + 0x2000, LOW + 0x2000..RAM_END]);
+    assert_corrupted(&Rtt::attach(&mut memory, &target));
+}
+
+// No region, and the narrow paths
+
+#[test]
+fn an_id_outside_every_ram_region_is_a_probe_error() {
+    let outside = 0x3000_0000..0x3000_0100;
+    let mut memory = memory_with(
+        &[LOW_RAM, outside.clone()],
+        &[(outside.end - 32, header(8, 0))],
+    );
+    let region = ScanRegion::Ranges(vec![outside]);
+    let result = Rtt::attach_region(&mut memory, &ram_target(&[LOW_RAM]), &region);
+    assert!(matches!(result, Err(Error::Probe(_))), "{result:?}");
+}
+
+#[test]
+fn an_exact_address_past_ram_end_is_a_probe_error() {
+    let mut memory = memory_with(&[LOW_RAM], &[(STALE_AT, header(8, 0))]);
+    let region = ScanRegion::Exact(STALE_AT);
+    let result = Rtt::attach_region(&mut memory, &ram_target(&[LOW_RAM]), &region);
+    assert!(matches!(result, Err(Error::Probe(_))), "{result:?}");
 }

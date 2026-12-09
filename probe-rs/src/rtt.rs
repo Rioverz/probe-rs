@@ -54,6 +54,7 @@ use crate::Session;
 #[cfg(feature = "object")]
 use crate::meta::ElfMetadata;
 use crate::{Core, MemoryInterface, Target, config::MemoryRegion};
+use probe_rs_target::RegionMergeIterator;
 use std::ops::Range;
 use std::thread;
 use std::time::Duration;
@@ -308,8 +309,21 @@ impl Rtt {
         // Pointer from which to scan
         ptr: u64,
     ) -> Result<Rtt, Error> {
+        Self::attach_within(memory, target, ptr, None)
+    }
+
+    /// Like `attach_at`, but returns `ControlBlockCorrupted` for a block whose header or channel
+    /// table ends past `ram_end`.
+    fn attach_within(
+        memory: &mut impl MemoryInterface,
+        target: &RttTarget,
+        // Pointer from which to scan
+        ptr: u64,
+        ram_end: Option<u64>,
+    ) -> Result<Rtt, Error> {
         let is_64_bit = target.is_64_bit;
 
+        Self::fits_in_ram(ptr, RttControlBlockHeader::minimal_header_size(), ram_end)?;
         let mut mem = [0u32; RttControlBlockHeader::minimal_header_size() / 4];
         // Read the magic value first as unordered data, and read the subsequent pointers
         // as ordered u32 values.
@@ -343,6 +357,7 @@ impl Rtt {
             )));
         }
 
+        Self::fits_in_ram(ptr, rtt_header.total_rtt_buffer_size(), ram_end)?;
         // Read the rest of the control block
         let channel_buffer_len = rtt_header.total_rtt_buffer_size() - rtt_header.header_size();
         let mut mem = vec![0; channel_buffer_len / 4];
@@ -410,12 +425,14 @@ impl Rtt {
     /// Attaches to the one valid control block in `region`.
     ///
     /// Every RTT ID match is tried once, in the order the ranges are listed. A stale match (not
-    /// found, corrupted, or with a buffer that cannot be reached) is skipped, and the first such
-    /// error is kept. `ScanRegion::Exact` attaches at its address without a search.
+    /// found, corrupted, with a buffer that cannot be reached, or running past its RAM region) is
+    /// skipped, and the first such error is kept. `ScanRegion::Exact` attaches at its address
+    /// without a search.
     ///
     /// Returns `MultipleControlBlocksFound` with the addresses sorted when more than one block is
     /// valid, the first stale error (or else `ControlBlockNotFound`) when none is, and a `Probe`
-    /// error for a failed range read or any other read error.
+    /// error for a failed range read, a read error in RAM, or any read error at a match outside
+    /// RAM.
     pub fn attach_region(
         memory: &mut impl MemoryInterface,
         target: &RttTarget,
@@ -439,7 +456,7 @@ impl Rtt {
                 }
                 tried.push(ptr);
 
-                match Self::attach_at(memory, target, ptr) {
+                match Self::attach_within(memory, target, ptr, Self::ram_end(target, ptr)) {
                     Ok(rtt) => found.push(rtt),
                     Err(
                         error @ (Error::ControlBlockNotFound
@@ -529,6 +546,36 @@ impl Rtt {
                 Ok(ScanPlan::Search(regions.clone()))
             }
         }
+    }
+
+    /// Returns the end of the RAM that holds `ptr`, joining adjacent regions and taking the
+    /// largest end.
+    fn ram_end(target: &RttTarget, ptr: u64) -> Option<u64> {
+        target
+            .memory_regions
+            .iter()
+            .filter_map(MemoryRegion::as_ram_region)
+            .merge_consecutive()
+            .filter(|ram| ram.range.contains(&ptr))
+            .map(|ram| ram.range.end)
+            .max()
+    }
+
+    /// Returns `ControlBlockCorrupted`, with the address, size and end, when `size` bytes at
+    /// `ptr` end past `ram_end`. A `ram_end` of `None` sets no bound.
+    fn fits_in_ram(ptr: u64, size: usize, ram_end: Option<u64>) -> Result<(), Error> {
+        let Some(ram_end) = ram_end else {
+            return Ok(());
+        };
+        if ptr
+            .checked_add(size as u64)
+            .is_some_and(|end| end <= ram_end)
+        {
+            return Ok(());
+        }
+        Err(Error::ControlBlockCorrupted(format!(
+            "Control block at {ptr:#010x} needs {size} bytes and its RAM ends at {ram_end:#010x}"
+        )))
     }
 
     /// Reads `range` once and returns every RTT ID offset in it, in address order. Returns `None`
