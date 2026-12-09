@@ -1,7 +1,13 @@
-use nusb::MaybeFuture;
-use std::{sync::LazyLock, time::Duration};
+use nusb::{
+    Endpoint, MaybeFuture,
+    transfer::{Bulk, In, Out},
+};
+use std::{io, sync::LazyLock, time::Duration};
 
-use crate::probe::{stlink::StlinkError, usb_util::InterfaceExt};
+use crate::probe::{
+    stlink::StlinkError,
+    usb_util::{BulkReadExt, BulkWriteExt},
+};
 
 use std::collections::HashMap;
 
@@ -54,8 +60,43 @@ impl StLinkInfo {
 
 pub(crate) struct StLinkUsbDevice {
     device_handle: nusb::Device,
-    interface: nusb::Interface,
+    ep_out: Endpoint<Bulk, Out>,
+    ep_in: Endpoint<Bulk, In>,
+    ep_swo: Endpoint<Bulk, In>,
     pub(crate) info: &'static StLinkInfo,
+}
+
+/// A transfer cancelled on an earlier timeout has not come back yet
+#[derive(Debug)]
+struct StaleTransfer {
+    endpoint: u8,
+}
+
+impl std::fmt::Display for StaleTransfer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a transfer from an earlier timeout on endpoint {:#04x} has not returned; reopen the probe",
+            self.endpoint
+        )
+    }
+}
+
+impl std::error::Error for StaleTransfer {}
+
+/// Refuse a transfer while one cancelled on a timeout is still pending
+///
+/// Its completion would come back as the reply to the next transfer
+fn refuse_if_pending(pending: usize, endpoint: u8) -> Result<(), StlinkError> {
+    if pending == 0 {
+        return Ok(());
+    }
+    tracing::debug!(
+        "a transfer on endpoint {endpoint:#04x} is still pending; refusing the next one"
+    );
+    Err(StlinkError::Usb(io::Error::other(StaleTransfer {
+        endpoint,
+    })))
 }
 
 impl std::fmt::Debug for StLinkUsbDevice {
@@ -96,8 +137,9 @@ impl StLinkUsbDevice {
 
         let mut buf = [0; 512];
         let mut drained = 0;
+        refuse_if_pending(self.ep_in.pending(), self.ep_in.endpoint_address())?;
         while drained < MAX_DRAIN {
-            match self.interface.read_bulk(self.info.ep_in, &mut buf, QUIET) {
+            match self.ep_in.read_bulk(&mut buf, QUIET) {
                 Ok(read) => drained += read,
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => break,
                 Err(e) => return Err(StlinkError::Usb(e)),
@@ -168,9 +210,22 @@ impl StLinkUsbDevice {
 
         tracing::debug!("Claimed interface 0 of USB device.");
 
+        // Claim the endpoints once, each holds the interface open
+        let ep_out = interface
+            .endpoint::<Bulk, Out>(info.ep_out)
+            .map_err(|e| ProbeCreationError::Usb(e.into()))?;
+        let ep_in = interface
+            .endpoint::<Bulk, In>(info.ep_in)
+            .map_err(|e| ProbeCreationError::Usb(e.into()))?;
+        let ep_swo = interface
+            .endpoint::<Bulk, In>(info.ep_swo)
+            .map_err(|e| ProbeCreationError::Usb(e.into()))?;
+
         let usb_stlink = Self {
             device_handle,
-            interface,
+            ep_out,
+            ep_in,
+            ep_swo,
             info,
         };
 
@@ -203,10 +258,10 @@ impl StLinkUsb for StLinkUsbDevice {
         let mut padded_cmd = [0u8; CMD_LEN];
         padded_cmd[..cmd.len()].copy_from_slice(cmd);
 
-        let ep_out = self.info.ep_out;
-        let ep_in = self.info.ep_in;
-
-        let written_bytes = self.interface.write_bulk(ep_out, &padded_cmd, timeout)?;
+        // A stale IN transfer would take the reply to this command
+        refuse_if_pending(self.ep_out.pending(), self.ep_out.endpoint_address())?;
+        refuse_if_pending(self.ep_in.pending(), self.ep_in.endpoint_address())?;
+        let written_bytes = self.ep_out.write_bulk(&padded_cmd, timeout)?;
 
         if written_bytes != CMD_LEN {
             return Err(StlinkError::NotEnoughBytesWritten {
@@ -222,9 +277,9 @@ impl StLinkUsb for StLinkUsbDevice {
             let mut write_index = 0;
 
             while remaining_bytes > 0 {
-                let written_bytes =
-                    self.interface
-                        .write_bulk(ep_out, &write_data[write_index..], timeout)?;
+                let written_bytes = self
+                    .ep_out
+                    .write_bulk(&write_data[write_index..], timeout)?;
 
                 remaining_bytes -= written_bytes;
                 write_index += written_bytes;
@@ -245,9 +300,9 @@ impl StLinkUsb for StLinkUsbDevice {
             let mut read_index = 0;
 
             while remaining_bytes > 0 {
-                let read_bytes =
-                    self.interface
-                        .read_bulk(ep_in, &mut read_data[read_index..], timeout)?;
+                let read_bytes = self
+                    .ep_in
+                    .read_bulk(&mut read_data[read_index..], timeout)?;
 
                 read_index += read_bytes;
                 remaining_bytes -= read_bytes;
@@ -269,13 +324,12 @@ impl StLinkUsb for StLinkUsbDevice {
             timeout
         );
 
-        let ep_swo = self.info.ep_swo;
-
         if read_data.is_empty() {
             Ok(0)
         } else {
-            self.interface
-                .read_bulk(ep_swo, read_data, timeout)
+            refuse_if_pending(self.ep_swo.pending(), self.ep_swo.endpoint_address())?;
+            self.ep_swo
+                .read_bulk(read_data, timeout)
                 .map_err(StlinkError::Usb)
         }
     }
