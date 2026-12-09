@@ -168,6 +168,7 @@ pub struct Flasher {
     pub(super) code_valid: bool,
     pub(super) regions: Vec<LoadedRegion>,
     pub(super) read_flasher_rtt: bool,
+    pub(super) preserve_prepared_target_clock: bool,
 }
 
 /// The byte used to fill the stack when checking for stack overflows.
@@ -193,6 +194,7 @@ impl Flasher {
             code_valid: false,
             regions: Vec::new(),
             read_flasher_rtt: false,
+            preserve_prepared_target_clock: false,
         })
     }
 
@@ -243,9 +245,13 @@ impl Flasher {
         let mut core = session.core(self.core_index).map_err(FlashError::Core)?;
 
         // TODO: we probably want a full system reset here to make sure peripherals don't interfere.
-        tracing::debug!("Reset and halt core {}", self.core_index);
-        core.reset_and_halt(Duration::from_millis(500))
-            .map_err(FlashError::ResetAndHalt)?;
+        if !self.preserve_prepared_target_clock {
+            tracing::debug!("Reset and halt core {}", self.core_index);
+            core.reset_and_halt(Duration::from_millis(500))
+                .map_err(FlashError::ResetAndHalt)?;
+        } else if !core.core_halted().map_err(FlashError::Core)? {
+            return Err(FlashError::PreparedTargetNotHalted);
+        }
 
         // TODO: Possible special preparation of the target such as enabling faster clocks for the flash e.g.
 
@@ -1525,5 +1531,92 @@ impl ActiveFlasher<'_, '_, Program> {
                 page_address: last_page_address,
                 source: Box::new(error),
             })
+    }
+}
+
+#[cfg(all(test, feature = "builtin-targets"))]
+mod tests {
+    use super::Flasher;
+    use crate::flashing::FlashError;
+    use crate::probe::Probe;
+    use crate::probe::fake_probe::{FakeProbe, MockCoreHandles};
+    use crate::{Permissions, Session};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    const CHIP: &str = "nrf51822_xxAC";
+
+    fn attach(probe: FakeProbe) -> Session {
+        Probe::from_specific_probe(Box::new(probe))
+            .attach(CHIP, Permissions::default())
+            .expect("attach fake probe")
+    }
+
+    fn mock_flasher(session: &Session) -> Flasher {
+        let target = session.target().clone();
+        let algo = target.flash_algorithms[0].clone();
+        Flasher::new(&target, 0, &algo).expect("build flasher")
+    }
+
+    // Number of resets the core received during `load`, counted from zero so the
+    // resets of the attach do not count.
+    fn resets_during_load(
+        flasher: &mut Flasher,
+        session: &mut Session,
+        handles: &MockCoreHandles,
+    ) -> usize {
+        handles.reset_requests.store(0, Ordering::Relaxed);
+        let _ = flasher.load(session);
+        handles.reset_requests.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn preserve_off_calls_reset_and_halt() {
+        let (probe, handles) = FakeProbe::with_mocked_core_observable();
+        let mut session = attach(probe);
+        let _ = session.core(0).unwrap().run();
+        let mut flasher = mock_flasher(&session);
+        assert!(!flasher.preserve_prepared_target_clock);
+        let resets = resets_during_load(&mut flasher, &mut session, &handles);
+        assert!(resets >= 1, "load requested no reset with the flag off");
+    }
+
+    #[test]
+    fn preserve_on_halted_core_skips_reset() {
+        let (probe, handles) = FakeProbe::with_mocked_core_observable();
+        let mut session = attach(probe);
+        session
+            .core(0)
+            .unwrap()
+            .halt(Duration::from_millis(100))
+            .expect("halt mocked core");
+        assert!(session.core(0).unwrap().core_halted().unwrap());
+        let mut flasher = mock_flasher(&session);
+        flasher.preserve_prepared_target_clock = true;
+
+        handles.reset_requests.store(0, Ordering::Relaxed);
+        handles.status_reads.store(0, Ordering::Relaxed);
+        let _ = flasher.load(&mut session);
+        let resets = handles.reset_requests.load(Ordering::Relaxed);
+        let status_reads = handles.status_reads.load(Ordering::Relaxed);
+
+        // The halt check reads the core status, so a load that returns before the
+        // check reads none.
+        assert!(status_reads >= 1, "load did not read the core status");
+        assert_eq!(resets, 0, "load reset a halted core with the flag on");
+    }
+
+    #[test]
+    fn failed_core_status_read_maps_to_flash_error_core() {
+        let (probe, handles) = FakeProbe::with_mocked_core_observable();
+        let mut session = attach(probe);
+        let mut flasher = mock_flasher(&session);
+        flasher.preserve_prepared_target_clock = true;
+        // Set only now, so the status reads of the attach succeed.
+        handles.fail_status_read.store(true, Ordering::Relaxed);
+        let err = flasher
+            .load(&mut session)
+            .expect_err("a failed core status read must fail the load");
+        assert!(matches!(err, FlashError::Core(_)), "got {err:?}");
     }
 }

@@ -1237,7 +1237,19 @@ impl FlashLoader {
         session: &mut Session,
         progress: &mut FlashProgress<'_>,
     ) -> Result<(), FlashError> {
-        let mut plan = self.prepare_plan(session, false, &[], false)?;
+        self.verify_with(session, progress, false)
+    }
+
+    /// Verifies data on the device, with `preserve_prepared_target_clock` as in
+    /// [`DownloadOptions`].
+    fn verify_with(
+        &self,
+        session: &mut Session,
+        progress: &mut FlashProgress<'_>,
+        preserve_prepared_target_clock: bool,
+    ) -> Result<(), FlashError> {
+        let mut plan =
+            self.prepare_plan(session, false, &[], false, preserve_prepared_target_clock)?;
 
         for method in plan.iter_mut() {
             method.add_verify_progress_bar(progress);
@@ -1271,6 +1283,7 @@ impl FlashLoader {
             options.keep_unwritten_bytes,
             &options.preferred_algos,
             options.do_chip_erase,
+            options.preserve_prepared_target_clock,
         )?;
 
         if options.dry_run {
@@ -1286,7 +1299,11 @@ impl FlashLoader {
         // A method that cannot skip single sectors writes all its data. Skip the download if the
         // target holds the full image already.
         if options.preverify && !plan.iter().all(|method| method.skips_unchanged(&options)) {
-            match self.verify(session, &mut options.progress) {
+            match self.verify_with(
+                session,
+                &mut options.progress,
+                options.preserve_prepared_target_clock,
+            ) {
                 Ok(()) => {
                     tracing::info!("The target holds the image already, skipping the download");
                     return Ok(());
@@ -1471,6 +1488,7 @@ impl FlashLoader {
         restore_unwritten_bytes: bool,
         opt_preferred_algos: &[String],
         chip_erase: bool,
+        preserve_prepared_target_clock: bool,
     ) -> Result<Vec<Box<dyn DownloadMethod + '_>>, FlashError> {
         tracing::debug!("Contents of builder:");
         for (&address, data) in &self.builder.data {
@@ -1579,6 +1597,7 @@ impl FlashLoader {
                 } else {
                     let mut f = Flasher::new(target, core, algo)?;
                     f.read_rtt_output(self.read_flasher_rtt);
+                    f.preserve_prepared_target_clock = preserve_prepared_target_clock;
                     Box::new(f)
                 };
                 flasher.add_region(region, &self.builder, restore_unwritten_bytes)?;
