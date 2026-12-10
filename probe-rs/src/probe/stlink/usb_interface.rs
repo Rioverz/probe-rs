@@ -348,3 +348,39 @@ impl StLinkUsb for StLinkUsbDevice {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ADDRESS: u8 = 0x81;
+
+    fn assert_stale(result: Result<(), StlinkError>) {
+        let Err(StlinkError::Usb(error)) = result else {
+            panic!("expected a stale transfer error, got {result:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        let stale = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<StaleTransfer>())
+            .unwrap_or_else(|| panic!("payload is not a stale transfer: {error:?}"));
+        assert_eq!(stale.endpoint, ADDRESS);
+    }
+
+    #[test]
+    fn a_pending_transfer_refuses_the_next_one_for_its_endpoint() {
+        assert_stale(refuse_if_pending(1, ADDRESS));
+    }
+
+    #[test]
+    fn nothing_pending_goes_ahead_at_once() {
+        refuse_if_pending(0, ADDRESS).unwrap();
+    }
+
+    #[test]
+    fn stale_transfer_text_names_the_endpoint_and_the_reopen() {
+        let text = StaleTransfer { endpoint: ADDRESS }.to_string();
+        assert!(text.contains("0x81"), "{text}");
+        assert!(text.contains("reopen the probe"), "{text}");
+    }
+}

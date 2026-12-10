@@ -574,4 +574,22 @@ mod tests {
         ));
         assert!(!loses_pipelined_replies("DAPLink CMSIS-DAP"));
     }
+
+    #[test]
+    fn a_kept_claim_error_is_reported_and_none_means_not_found() {
+        assert!(matches!(not_opened(None), ProbeCreationError::NotFound));
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            not_opened(Some(denied)),
+            ProbeCreationError::Usb(error) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+    }
+
+    #[test]
+    fn the_os_cause_of_a_failed_claim_is_the_error_source() {
+        let error = not_opened(Some(io::Error::from_raw_os_error(5)));
+        let source = std::error::Error::source(&error).expect("the claim error is the source");
+        let cause = source.downcast_ref::<io::Error>().expect("an io::Error");
+        assert_eq!(cause.raw_os_error(), Some(5));
+    }
 }
